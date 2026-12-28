@@ -1,0 +1,51 @@
+# ── 本机私有数据、密钥与配置：绝对不要提交 / 上传 ──
+userdata/
+userdata*/
+binance-keys/
+backup/
+backups/
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+.env
+.env.*
+secrets/
+private/
+binance-private.json
+alerts.json
+alert-channels.json
+window-state.json
+
+# ── 本机开发记录 / 测试产物 / 研究资料（私有） ──
+docs/
+artifacts/
+_research/
+价格行为知识库_建设报告.md
+最终验收报告.md
+*.tmp
+*.bak
+*.orig
+
+# ── 依赖与构建中间产物 ──
+node_modules/
+build-exe/
+__pycache__/
+*.pyc
+*.pyo
+.vite/
+.cache/
+
+# ── 系统与编辑器 ──
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/

@@ -1,0 +1,26 @@
+{
+  "name": "trade-review-desk",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "本地交易复盘台：黄金、原油、欧美、日美四个品种的极简 TradingView 风格画图与回放。",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "start": "node server.mjs --open",
+    "serve": "node server.mjs",
+    "test:e2e": "node scripts/e2e-smoke.mjs",
+    "typecheck": "tsc --noEmit",
+    "build:exe": "python scripts/build_exe.py"
+  },
+  "dependencies": {
+    "@tradecanvas/chart": "3.16.0",
+    "review-journal-core": "file:journal-core"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.57.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.4"
+  }
+}
