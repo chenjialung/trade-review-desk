@@ -140,9 +140,21 @@ def build_backup(root: Path, dest: Path, stamp: str) -> dict:
                 continue
             dst = out_dir / name
             try:
-                if name.lower().endswith(SQLITE_SIDECARS):
+                in_webview = (
+                    len(rel.parts) >= 2
+                    and rel.parts[0].lower() == "userdata"
+                    and rel.parts[1].lower() == "webview"
+                )
+                if name.lower().endswith(SQLITE_SIDECARS) and not in_webview:
                     raise OSError("SQLite sidecar without a copied database")
-                if (name.lower().endswith(SQLITE_SUFFIXES) or rel.parts[0].lower() == "userdata") and looks_like_sqlite(src):
+                # WebView2 keeps its Chromium SQLite files open while 复盘台 is running;
+                # SQLite's backup API would keep retrying forever on those locks, so copy
+                # them with bounded retries and let the manifest report any locked file.
+                if (
+                    not in_webview
+                    and (name.lower().endswith(SQLITE_SUFFIXES) or rel.parts[0].lower() == "userdata")
+                    and looks_like_sqlite(src)
+                ):
                     backup_sqlite(src, dst)
                     handled_dbs.add(src)
                     for suffix in SQLITE_SIDECARS:
@@ -294,7 +306,17 @@ def main() -> int:
     if args.keep > 0:
         print(f"Retention: kept newest {args.keep} backup(s), removed {len(removed)} old item(s)")
     print("This backup contains private data and API credentials. Do NOT upload it.")
-    return 1 if manifest["failed_files"] else 0
+    # WebView2/Chromium may keep a few runtime cache files locked while 复盘台 is open.
+    # They are still listed in manifest.json, but only failures outside the WebView
+    # runtime tree make the backup incomplete.
+    fatal_failures = [
+        item for item in manifest["failed_files"]
+        if not item["path"].startswith("userdata/webview/")
+    ]
+    locked_webview = len(manifest["failed_files"]) - len(fatal_failures)
+    if locked_webview:
+        print(f"Note: {locked_webview} locked WebView runtime file(s) skipped; see manifest.json")
+    return 1 if fatal_failures else 0
 
 
 if __name__ == "__main__":
