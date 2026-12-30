@@ -7,6 +7,7 @@ charts and personal settings), so keep the destination private.
 Usage:
     python scripts/backup_local.py
     python scripts/backup_local.py --dest "D:\\my-private-backups"
+    python scripts/backup_local.py --dest "D:\\my-private-backups" --keep 7
 
 Tip: close 复盘台 first for a cold snapshot. The SQLite database is copied with
 SQLite's online backup API, so a live backup is also supported.
@@ -17,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -221,12 +223,44 @@ Python:      python -c "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1]
     return digest
 
 
+def prune_old_backups(dest: Path, keep: int, current: str) -> list[str]:
+    """Keep only the newest `keep` timestamped backup sets in `dest`."""
+    if keep <= 0:
+        return []
+    stamps = sorted(
+        (p.name for p in dest.iterdir() if p.is_dir() and re.fullmatch(r"\d{8}-\d{6}", p.name)),
+        reverse=True,
+    )
+    removed: list[str] = []
+    for stamp in stamps[keep:]:
+        if stamp == current:
+            continue
+        version_dir = dest / stamp
+        archive = dest / f"复盘台-完整本地备份-{stamp}.zip"
+        try:
+            shutil.rmtree(version_dir)
+            removed.append(version_dir.name)
+        except OSError as exc:
+            print(f"WARNING: could not remove old backup {version_dir.name}: {exc}", file=sys.stderr)
+        try:
+            archive.unlink()
+            removed.append(archive.name)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"WARNING: could not remove old backup {archive.name}: {exc}", file=sys.stderr)
+    return removed
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Create a private local backup of Trade Review Desk")
     parser.add_argument("--dest", type=Path, default=None, help="backup root directory (default: sibling 'backups' folder)")
     parser.add_argument("--project", type=Path, default=Path(__file__).resolve().parents[1], help="project root")
+    parser.add_argument("--keep", type=int, default=0, metavar="N", help="keep only the newest N timestamped backups (0 = keep all)")
     parser.add_argument("--compress-level", type=int, default=6, choices=range(0, 10), metavar="0..9")
     args = parser.parse_args()
+    if args.keep < 0:
+        parser.error("--keep must be 0 or greater")
     root = args.project.resolve()
     if not (root / "server.mjs").is_file():
         print(f"Not a Trade Review Desk project: {root}", file=sys.stderr)
@@ -252,10 +286,13 @@ def main() -> int:
     print("Compressing archive...")
     zip_snapshot(built["snapshot"], archive, "复盘台", args.compress_level)
     digest = write_checksums_and_notes(built["version_dir"], archive, manifest)
+    removed = prune_old_backups(dest, args.keep, stamp)
     size_mb = archive.stat().st_size / 1024 / 1024
     print(f"Archive : {archive} ({size_mb:.1f} MiB)")
     print(f"SHA-256 : {digest}")
     print(f"Manifest: {built['version_dir'] / 'manifest.json'}")
+    if args.keep > 0:
+        print(f"Retention: kept newest {args.keep} backup(s), removed {len(removed)} old item(s)")
     print("This backup contains private data and API credentials. Do NOT upload it.")
     return 1 if manifest["failed_files"] else 0
 

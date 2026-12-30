@@ -195,6 +195,8 @@ node scripts/test-live-mode.mjs              # 实时看盘端到端主流程
 
 **自动化参考：** 仓库里的 [`scripts/backup_local.py`](scripts/backup_local.py) 可直接运行，按时间戳生成本机完整快照、ZIP 与 SHA-256 清单；它只读写本机目录，不会上传任何内容。
 
+**保留最近几份：** 加上 `--keep 7` 会在备份成功后只保留最近 7 份带时间戳的快照与压缩包，例如 `python scripts/backup_local.py --dest "D:\复盘台备份" --keep 7`。
+
 建议把整个项目文件夹（程序与 `userdata/` 一起）放在独立、固定的目录，升级或重装其他软件时不要删除它；并且定期把 `userdata/` 备份到另一个磁盘。
 
 ## 已知限制
