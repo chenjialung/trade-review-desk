@@ -15,7 +15,7 @@
   --warn: #f0a020;
   --draw-accent: #f5c542;
   --radius: 8px;
-  --font: "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
   --mono: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
 }
 
@@ -54,6 +54,10 @@ textarea:focus-visible {
   height: 100vh;
   min-width: 960px;
 }
+
+/* 实盘是主界面：首屏完全隐藏复盘 DOM；切回复盘后恢复显示。 */
+html[data-view="live"] #app { display: none; }
+html[data-view="review"] #app { display: flex; }
 
 /* 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€ 椤舵爮 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€ */
 .topbar {
@@ -845,6 +849,36 @@ textarea:focus-visible {
   background: var(--bg);
 }
 
+/* 左上角极简图例（与实盘同款）：只有品种名 + 涨跌幅，不再堆 OHLCV 说明。 */
+.chart-mini-legend {
+  position: absolute;
+  left: 10px;
+  top: 8px;
+  z-index: 12;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--panel) 72%, transparent);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.chart-mini-legend > span:first-child { color: var(--text); font-weight: 650; }
+.chart-mini-legend .up { color: var(--up); font-weight: 650; }
+.chart-mini-legend .down { color: var(--down); font-weight: 650; }
+.chart-mini-legend .flat { color: var(--text-faint); font-weight: 650; }
+/* 图标图例让出顶部位置，避免与极简图例重叠。 */
+.chart-stage .tcw-ind-legend { top: 30px !important; }
+html.review-mono .chart-mini-legend { background: transparent; }
+html.review-mono .chart-mini-legend > span:first-child { color: #1c2026; }
+html.review-mono .chart-mini-legend .up { color: #1c2026; }
+html.review-mono .chart-mini-legend .down { color: #5a6270; }
+html.review-mono .chart-mini-legend .flat { color: #788190; }
+
 #chart-host {
   position: absolute;
   inset: 0;
@@ -1025,6 +1059,7 @@ textarea:focus-visible {
   gap: 7px;
   overflow: hidden;
 }
+.status-right { margin-left: auto; }
 
 .status-dot {
   width: 6px;

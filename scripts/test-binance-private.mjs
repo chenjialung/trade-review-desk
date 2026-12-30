@@ -215,6 +215,108 @@ await check('自生成 RSA Key：私钥 PEM（SHA-256）签名可被公钥验证
   }
 });
 
+await check('本机时钟比币安慢 20 秒：自动对时后快照成功，且不重复打时间接口', async () => {
+  const skewed = await startMockBinance({ clockSkewMs: 20_000 });
+  const prevBase = process.env.BINANCE_BASE; const prevCfg = process.env.BINANCE_PRIVATE_CONFIG;
+  const tmpSkew = fs.mkdtempSync(path.join(os.tmpdir(), 'binp-skew-'));
+  process.env.BINANCE_BASE = skewed.url; process.env.BINANCE_PRIVATE_CONFIG = path.join(tmpSkew, 'binance-private.json');
+  const svc = new BinancePrivateService({ userDataDir: tmpSkew, idleMs: 3000 });
+  try {
+    // 配置校验就会走对时：三签请求全部通过
+    const st = await svc.configure({ apiKey: MOCK_KEY, apiSecret: MOCK_SECRET });
+    assert.equal(st.configured, true);
+    assert.equal(skewed.timeCalls.length, 1);
+    assert.ok(Math.abs(svc.clockOffset - 20_000) < 1500, `offset=${svc.clockOffset}`);
+    const snap = await svc.snapshot('XAUUSDT');
+    assert.equal(snap.positions.length, 1);
+    // 300ms 缓存过期后再查：TTL 内不再请求 /fapi/v1/time
+    await new Promise((r) => setTimeout(r, 350));
+    const snap2 = await svc.snapshot('XAUUSDT');
+    assert.equal(snap2.orders.length, 3);
+    assert.equal(skewed.timeCalls.length, 1);
+    // 本机时间仍差 20 秒，但签名时间戳已经按币安时间对齐
+    assert.equal(svc.clockRetries, 0);
+    assert.ok(svc.signedTimestamp() - Date.now() > 18_000);
+  } finally {
+    svc.stop(); process.env.BINANCE_BASE = prevBase; process.env.BINANCE_PRIVATE_CONFIG = prevCfg; await skewed.close();
+  }
+});
+
+await check('本机时钟比币安快 20 秒（时间戳超前）：自动对时后快照成功', async () => {
+  const skewed = await startMockBinance({ clockSkewMs: -20_000 });
+  const prevBase = process.env.BINANCE_BASE; const prevCfg = process.env.BINANCE_PRIVATE_CONFIG;
+  const tmpSkew = fs.mkdtempSync(path.join(os.tmpdir(), 'binp-skew2-'));
+  process.env.BINANCE_BASE = skewed.url; process.env.BINANCE_PRIVATE_CONFIG = path.join(tmpSkew, 'binance-private.json');
+  const svc = new BinancePrivateService({ userDataDir: tmpSkew, idleMs: 3000 });
+  try {
+    await svc.configure({ apiKey: MOCK_KEY, apiSecret: MOCK_SECRET });
+    assert.ok(Math.abs(svc.clockOffset + 20_000) < 1500, `offset=${svc.clockOffset}`);
+    const snap = await svc.snapshot('XAUUSDT');
+    assert.equal(snap.positions.length, 1);
+    assert.equal(snap.account.availableBalance, 5017.49);
+  } finally {
+    svc.stop(); process.env.BINANCE_BASE = prevBase; process.env.BINANCE_PRIVATE_CONFIG = prevCfg; await skewed.close();
+  }
+});
+
+await check('运行中时钟突然被改偏：首次 -1021 后自动重新对时并重试成功', async () => {
+  const skewed = await startMockBinance({ clockSkewMs: 20_000 });
+  const prevBase = process.env.BINANCE_BASE; const prevCfg = process.env.BINANCE_PRIVATE_CONFIG;
+  const tmpSkew = fs.mkdtempSync(path.join(os.tmpdir(), 'binp-skew3-'));
+  process.env.BINANCE_BASE = skewed.url; process.env.BINANCE_PRIVATE_CONFIG = path.join(tmpSkew, 'binance-private.json');
+  const svc = new BinancePrivateService({ userDataDir: tmpSkew, idleMs: 3000 });
+  try {
+    await svc.configure({ apiKey: MOCK_KEY, apiSecret: MOCK_SECRET });
+    assert.equal(skewed.timeCalls.length, 1);
+    // 运行中服务器时间基准突变（等价于本机时钟被改了 40 秒），TTL 内的旧偏移失效
+    skewed.clock.skewMs = -20_000;
+    const snap = await svc.snapshot('XAUUSDT');
+    assert.equal(snap.positions.length, 1);
+    assert.equal(snap.orders.length, 3);
+    assert.equal(svc.clockRetries, 1, '应触发一次 -1021 重试');
+    assert.equal(skewed.timeCalls.length, 2, '应强制重新对时一次');
+    assert.ok(Math.abs(svc.clockOffset + 20_000) < 1500, `offset=${svc.clockOffset}`);
+  } finally {
+    svc.stop(); process.env.BINANCE_BASE = prevBase; process.env.BINANCE_PRIVATE_CONFIG = prevCfg; await skewed.close();
+  }
+});
+
+await check('时间接口 500 且本机时钟准：退回本机时间继续查询，不因对时失败而卡死', async () => {
+  const noTime = await startMockBinance({ clockSkewMs: 0 });
+  const prevBase = process.env.BINANCE_BASE; const prevCfg = process.env.BINANCE_PRIVATE_CONFIG;
+  const tmpNo = fs.mkdtempSync(path.join(os.tmpdir(), 'binp-notime-'));
+  process.env.BINANCE_BASE = noTime.url; process.env.BINANCE_PRIVATE_CONFIG = path.join(tmpNo, 'binance-private.json');
+  const svc = new BinancePrivateService({ userDataDir: tmpNo, idleMs: 3000 });
+  try {
+    await svc.configure({ apiKey: MOCK_KEY, apiSecret: MOCK_SECRET });
+    assert.equal(noTime.timeCalls.length, 1);
+    // 时间接口之后开始 500：TTL 过期后再查，对时失败但退回本机时间，查询仍然成功
+    noTime.clock.failTime = true;
+    svc.clockSyncedAt = 0;
+    const snap = await svc.snapshot('XAUUSDT');
+    assert.equal(snap.positions.length, 1);
+    assert.equal(snap.orders.length, 3);
+    assert.ok(noTime.timeCalls.length >= 2, '应尝试过对时');
+  } finally {
+    svc.stop(); process.env.BINANCE_BASE = prevBase; process.env.BINANCE_PRIVATE_CONFIG = prevCfg; await noTime.close();
+  }
+});
+
+await check('时间接口 500 且本机时钟偏差 20 秒：对时失败后给出可读的服务器时间获取失败提示', async () => {
+  const noTime = await startMockBinance({ clockSkewMs: 20_000 });
+  const prevBase = process.env.BINANCE_BASE; const prevCfg = process.env.BINANCE_PRIVATE_CONFIG;
+  const tmpNo = fs.mkdtempSync(path.join(os.tmpdir(), 'binp-notime2-'));
+  process.env.BINANCE_BASE = noTime.url; process.env.BINANCE_PRIVATE_CONFIG = path.join(tmpNo, 'binance-private.json');
+  const svc = new BinancePrivateService({ userDataDir: tmpNo, idleMs: 3000 });
+  try {
+    noTime.clock.failTime = true;
+    await assert.rejects(() => svc.configure({ apiKey: MOCK_KEY, apiSecret: MOCK_SECRET }), (e) => /获取币安服务器时间失败/.test(e.message) && /HTTP 500/.test(e.message));
+    assert.equal(svc.status().configured, false);
+  } finally {
+    svc.stop(); process.env.BINANCE_BASE = prevBase; process.env.BINANCE_PRIVATE_CONFIG = prevCfg; await noTime.close();
+  }
+});
+
 await check('清除密钥：文件删除、状态回到未配置', () => {
   const s = service.clear();
   assert.equal(s.configured, false);

@@ -15,9 +15,13 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import re
 import sys
+import threading
 import time
+import urllib.parse
+from concurrent.futures import Future, ThreadPoolExecutor, wait as futures_wait
 from typing import Any
 
 try:
@@ -73,6 +77,135 @@ MT5_ALLOWED_INDICES = {"US500"}
 # 币安：加密永续（PERPETUAL）只保留 24h 成交额 >= 50,000,000 USDT 的币种；
 # TradFi 永续（股票/ETF/贵金属/能源金属等）不受这个门槛限制，全部保留。
 BINANCE_CRYPTO_MIN_QUOTE_VOLUME = 50_000_000.0
+
+# ── 币安品种的「涨幅」：与 MT5 同口径，相对昨日收盘价的当日涨跌 ────────────────────
+# 以前涨幅直接取币安 /fapi/v1/ticker/24hr 的 priceChangePercent —— 那是滚动 24 小时涨跌幅
+# （基准是 24 小时前那一刻），和 MT5 的「相对昨收」经常差好几个百分点，看着很割裂。
+# 现在：涨幅% = (最新价 − 昨收参考价) / 昨收参考价 × 100，四舍五入保留两位；
+# 昨收参考价 = 券商交易日界（券商当地零点）之前最后一根 1 小时 K 线的收盘价。
+# 交易日界与 MT5 的券商时区一致（mt5_bridge.eu_dst_offset_at 规则）：
+#   冬令时 UTC+2 → 北京时间 06:00 换日；夏令时 UTC+3 → 北京时间 05:00 换日。
+# 24 小时成交额、成交量、按成交额排序仍用 24hr ticker，不受影响。
+BINANCE_DAY_OFFSET_ENV = "BINANCE_DAY_OFFSET_HOURS"
+BINANCE_DAY_REF_RETRY_SECONDS = 30.0   # 某个品种补拉失败后的冷却时间，过后自动重试
+BINANCE_DAY_REF_WORKERS = 10           # 补拉昨收的线程池大小（只拉轻量 1h K 线，权重低）
+BINANCE_DAY_REF_WAIT_CATALOG = 24.0    # catalog 首次补齐最多等这么久（Node 侧 catalog 超时 30 秒）
+BINANCE_DAY_REF_WAIT_QUOTES = 1.2      # quotes 只等一小会儿，慢的留后台下次轮询自动用上
+BINANCE_DAY_REF_KLINE_LIMIT = 30       # 先拉最近 30 根 1h（覆盖 30 小时，权重 1，最省）
+BINANCE_DAY_REF_KLINE_LIMIT_EXTENDED = 168  # 30 小时内找不到界前 K 线（休市/刚开盘）再回看 7 天
+BINANCE_DAY_REF_CACHE = str(os.environ.get("BINANCE_DAY_REF_CACHE", "1")).strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def binance_day_ref_cache_path() -> str:
+    """昨收参考价的落盘缓存：userdata/live-binance-day-ref.json（只存当天，隔天自动作废）。"""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "userdata", "live-binance-day-ref.json")
+
+
+def _last_sunday(year: int, month: int) -> dt.datetime:
+    d = dt.datetime(year, month, 28)
+    while (d + dt.timedelta(days=1)).month == month:
+        d += dt.timedelta(days=1)
+    while d.weekday() != 6:
+        d -= dt.timedelta(days=1)
+    return d
+
+
+def _eu_dst_offset_at(local_naive: dt.datetime) -> int:
+    """欧洲夏令时规则（与 mt5_bridge.eu_dst_offset_at 相同）：夏令时 +3，其余 +2。"""
+    year = local_naive.year
+    start = _last_sunday(year, 3).replace(hour=1)
+    end = _last_sunday(year, 10).replace(hour=1)
+    return 3 if start <= local_naive < end else 2
+
+
+def broker_day_offset_hours(now: float | None = None) -> int:
+    """券商服务器时区相对 UTC 的偏移小时数：冬令时 +2，夏令时 +3（不初始化 MT5）。
+
+    可用环境变量 BINANCE_DAY_OFFSET_HOURS（0–14 的整数）覆盖，便于测试或换了券商。
+    """
+    override = str(os.environ.get(BINANCE_DAY_OFFSET_ENV, "") or "").strip()
+    if override:
+        try:
+            hours = int(override)
+            if 0 <= hours <= 14:
+                return hours
+        except Exception:
+            pass
+    ts = time.time() if now is None else float(now)
+    utc_naive = dt.datetime.fromtimestamp(ts, dt.timezone.utc).replace(tzinfo=None)
+    try:
+        import mt5_bridge as bridge  # 只复用 DST 规则，不连接 MT5
+        return int(bridge.eu_dst_offset_at(utc_naive))
+    except Exception:
+        return _eu_dst_offset_at(utc_naive)
+
+
+def broker_day_start_ms(now: float, offset_hours: int | None = None) -> int:
+    """券商当地零点（交易日界）对应的 UTC 毫秒时间戳。"""
+    offset = broker_day_offset_hours(now) if offset_hours is None else int(offset_hours)
+    local = int(now) + offset * 3600
+    day_start_local = local - (local % 86400)
+    return (day_start_local - offset * 3600) * 1000
+
+
+def broker_day_key(now: float, offset_hours: int | None = None) -> str:
+    """券商当地日期 YYYY-MM-DD：昨收缓存的「当天」键（跨日自动作废）。"""
+    offset = broker_day_offset_hours(now) if offset_hours is None else int(offset_hours)
+    local = int(now) + offset * 3600
+    return dt.datetime.fromtimestamp(local, dt.timezone.utc).strftime("%Y-%m-%d")
+
+
+def _is_positive_finite(value: Any) -> bool:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    return number > 0 and number == number and number not in (float("inf"), float("-inf"))
+
+
+def binance_broker_day_ref(rows: Any, cutoff_ms: int) -> float | None:
+    """从币安 1 小时 K 线里取「交易日界（不含）之前最后一根」的收盘价作为昨收参考价。
+
+    rows 为 /fapi/v1/klines 的返回：每行 [openTime(ms), open, high, low, close, ...]。
+    只认 openTime < cutoff 的 K 线；休市（TradFi 股票周末/节假日）或今天还没开盘时，
+    最后一根自然就是最近一次交易的收盘价（涨幅约 0，与 MT5 一致）。
+    找不到界前 K 线、或那一根的收盘价无效时返回 None —— 宁可空着显示 —，也不拿滚动 24h 冒充。
+    """
+    if not isinstance(rows, (list, tuple)) or not rows:
+        return None
+    best_open: int | None = None
+    best_close: float | None = None
+    for row in rows:
+        try:
+            if isinstance(row, dict):
+                raw_open = row.get("openTime", row.get("time"))
+                raw_close = row.get("close")
+            elif isinstance(row, (list, tuple)) and len(row) >= 5:
+                raw_open = row[0]
+                raw_close = row[4]
+            else:
+                continue
+            open_ms = int(raw_open)
+        except Exception:
+            continue
+        if open_ms >= cutoff_ms:
+            continue
+        if best_open is not None and open_ms <= best_open:
+            continue
+        # 以 openTime 最大的那根界前 K 线为准；若它收盘价无效，直接判 None，不往前找替代值。
+        best_open = open_ms
+        best_close = float(raw_close) if _is_positive_finite(raw_close) else None
+    return best_close
+
+
+def binance_change_pct(price: Any, ref: Any) -> float | None:
+    """当日涨跌幅（%）= (最新价 − 昨收) / 昨收 × 100，四舍五入两位；任一价格无效返回 None。"""
+    if not _is_positive_finite(price) or not _is_positive_finite(ref):
+        return None
+    p = float(price)
+    r = float(ref)
+    pct = round((p - r) / r * 100.0, 2)
+    return 0.0 if pct == 0 else pct
 
 
 def mt5_symbol_allowed(name: str, group: str) -> bool:
@@ -483,6 +616,16 @@ class BinanceSource:
         self._tickers: dict[str, dict[str, Any]] = {}
         self._tickers_at = 0.0
         self._meta: dict[str, dict[str, Any]] = {}
+        # 昨收参考价（与 MT5 同口径的当日涨跌）：
+        #   _day_ref[sym] = (交易日日期键 YYYY-MM-DD, 昨收参考价)
+        #   _day_ref_fail[sym] = 上次补拉失败的时刻（冷却 BINANCE_DAY_REF_RETRY_SECONDS 秒）
+        #   _day_ref_futures[sym] = 后台补拉中的 Future（线程池并发，不卡住行情主循环）
+        self._day_ref: dict[str, tuple[str, float]] = {}
+        self._day_ref_fail: dict[str, float] = {}
+        self._day_ref_futures: dict[str, Future] = {}
+        self._day_ref_pool: ThreadPoolExecutor | None = None
+        self._day_ref_disk_loaded = False
+        self._day_ref_tls = threading.local()
 
     def _get(self, path: str, timeout: float = 10.0) -> Any:
         req = self.urllib.Request(
@@ -541,6 +684,217 @@ class BinanceSource:
             self._prices = prices
             self._prices_at = now
 
+    # ── 昨收参考价：并发补拉 / 当天缓存 / 失败冷却 / 落盘缓存 ──────────────────────
+
+    def _thread_session(self) -> Any:
+        """每个补拉线程一条 requests.Session（keep-alive 复用 TLS，走与行情相同的代理）。
+        没装 requests 时返回 None，退回 urllib。"""
+        local = self._day_ref_tls
+        session = getattr(local, "session", None)
+        if session is None:
+            session = False
+            try:
+                import requests  # type: ignore
+
+                s = requests.Session()
+                s.headers.update({"User-Agent": "trade-review-desk-live/1.0", "Accept": "application/json"})
+                if self.proxy:
+                    s.proxies.update({"http": self.proxy, "https": self.proxy})
+                session = s
+            except Exception:
+                session = False
+            local.session = session
+        return session or None
+
+    def _fetch_day_ref_json(self, path: str, timeout: float = 10.0) -> Any:
+        session = self._thread_session()
+        if session is not None:
+            resp = session.get(f"{self.bb.BASE}{path}", timeout=timeout)
+            if resp.status_code != 200:
+                raise RuntimeError(f"币安 K 线接口 HTTP {resp.status_code}")
+            return resp.json()
+        opener = self.bb.build_opener(self.proxy)
+        req = self.urllib.Request(
+            f"{self.bb.BASE}{path}",
+            headers={"User-Agent": "trade-review-desk-live/1.0", "Accept": "application/json"},
+        )
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _fetch_day_ref(self, symbol: str) -> tuple[str, float]:
+        """拉单个品种的昨收参考价，返回 (交易日日期键, 昨收价)；失败抛异常，由调用方记冷却。
+
+        先拉最近 30 根 1h K 线（权重 1）；30 小时内找不到交易日前最后一根
+        （TradFi 股票/ETF 永续周末、节假日休市或今天刚开盘）再回看 7 天（168 根）。
+        """
+        sym = self._check_symbol(symbol)
+        now = time.time()
+        offset = broker_day_offset_hours(now)
+        cutoff = broker_day_start_ms(now, offset)
+        ref: float | None = None
+        for limit in (BINANCE_DAY_REF_KLINE_LIMIT, BINANCE_DAY_REF_KLINE_LIMIT_EXTENDED):
+            path = f"/fapi/v1/klines?symbol={urllib.parse.quote(sym)}&interval=1h&limit={limit}"
+            rows = self._fetch_day_ref_json(path, timeout=10.0)
+            if not isinstance(rows, list):
+                raise RuntimeError(f"{sym} 1h K 线返回格式异常")
+            ref = binance_broker_day_ref(rows, cutoff)
+            if ref is not None and ref > 0:
+                break
+        if ref is None or ref <= 0:
+            raise RuntimeError(f"{sym} 找不到交易日前最后一根 1h K 线的收盘价")
+        return broker_day_key(now, offset), float(ref)
+
+    def _day_ref_executor(self) -> ThreadPoolExecutor:
+        pool = self._day_ref_pool
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=BINANCE_DAY_REF_WORKERS, thread_name_prefix="binance-dayref")
+            self._day_ref_pool = pool
+        return pool
+
+    def _load_day_ref_cache(self, today: str) -> None:
+        """读当天的落盘缓存（同一天重开面板/重启 worker 不用再逐品种拉 K 线）。
+        文件不存在、隔天、格式损坏都静默忽略，下次补拉时重建。"""
+        if not BINANCE_DAY_REF_CACHE:
+            return
+        try:
+            with open(binance_day_ref_cache_path(), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict) or data.get("day") != today:
+                return
+            refs = data.get("refs")
+            if not isinstance(refs, dict):
+                return
+            for raw_sym, raw_ref in refs.items():
+                sym = str(raw_sym).upper()
+                if not SYMBOL_RE.match(sym) or not _is_positive_finite(raw_ref):
+                    continue
+                existing = self._day_ref.get(sym)
+                if existing is not None and existing[0] == today:
+                    continue
+                self._day_ref[sym] = (today, float(raw_ref))
+        except Exception:
+            return
+
+    def _save_day_ref_cache(self, today: str) -> None:
+        """把当天已拿到的参考价写盘（与盘上同一天的旧内容合并后原子替换）。失败不影响行情。"""
+        if not BINANCE_DAY_REF_CACHE:
+            return
+        try:
+            path = binance_day_ref_cache_path()
+            merged: dict[str, float] = {}
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    old = json.load(fh)
+                if isinstance(old, dict) and old.get("day") == today and isinstance(old.get("refs"), dict):
+                    for raw_sym, raw_ref in old["refs"].items():
+                        if _is_positive_finite(raw_ref):
+                            merged[str(raw_sym).upper()] = float(raw_ref)
+            except Exception:
+                pass
+            for sym, (day, ref) in list(self._day_ref.items()):
+                if day == today and _is_positive_finite(ref):
+                    merged[sym] = float(ref)
+            if not merged:
+                return
+            folder = os.path.dirname(path)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"day": today, "refs": merged}, fh, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def _reap_day_refs(self, today: str) -> bool:
+        """收割已完成的后台补拉：成功记入当天缓存，失败记冷却。返回是否有新参考价入账。"""
+        added = False
+        for sym in list(self._day_ref_futures.keys()):
+            fut = self._day_ref_futures.get(sym)
+            if fut is None or not fut.done():
+                continue
+            self._day_ref_futures.pop(sym, None)
+            try:
+                day, ref = fut.result()
+            except Exception:
+                self._day_ref_fail[sym] = time.time()
+                continue
+            if day != today or not _is_positive_finite(ref):
+                # 拉取途中跨日或拿到的参考价无效：这次不算，留给冷却后的下一次 ensure 重拉
+                self._day_ref_fail[sym] = time.time()
+                continue
+            self._day_ref_fail.pop(sym, None)
+            self._day_ref[sym] = (str(day), float(ref))
+            added = True
+        return added
+
+    def _ensure_day_refs(self, symbols: list[str], wait_seconds: float = 1.0) -> None:
+        """确保这些品种当天的昨收参考价已就绪。
+
+        当天已缓存的直接跳过；缺的提交线程池并发补拉。新提交的任务最多等 wait_seconds 秒
+        （到点没完的留在后台，下次调用自动收割，不阻塞行情）；已在后台拉的不重复提交、也不再等。
+        失败的品种冷却 BINANCE_DAY_REF_RETRY_SECONDS 秒后自动重试。跨日（或券商偏移变化）
+        后旧参考价自动作废并重拉；有新入账时写盘。
+        """
+        now = time.time()
+        today = broker_day_key(now, broker_day_offset_hours(now))
+        if not self._day_ref_disk_loaded:
+            self._day_ref_disk_loaded = True
+            self._load_day_ref_cache(today)
+        self._reap_day_refs(today)
+
+        need: list[str] = []
+        seen: set[str] = set()
+        for raw in symbols or []:
+            sym = str(raw).upper()
+            if sym in seen or not SYMBOL_RE.match(sym):
+                continue
+            seen.add(sym)
+            cached = self._day_ref.get(sym)
+            if cached is not None and cached[0] == today:
+                continue
+            if sym in self._day_ref_futures:
+                continue
+            fail_at = self._day_ref_fail.get(sym)
+            if fail_at is not None and now - fail_at < BINANCE_DAY_REF_RETRY_SECONDS:
+                continue
+            need.append(sym)
+
+        fresh: list[Future] = []
+        for sym in need:
+            try:
+                fut = self._day_ref_executor().submit(self._fetch_day_ref, sym)
+            except Exception:
+                self._day_ref_fail[sym] = time.time()
+                continue
+            self._day_ref_futures[sym] = fut
+            fresh.append(fut)
+
+        if fresh and wait_seconds > 0:
+            deadline = time.monotonic() + float(wait_seconds)
+            pending = set(fresh)
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                done, pending = futures_wait(pending, timeout=remaining)
+                if not done:
+                    break
+
+        if self._reap_day_refs(today):
+            self._save_day_ref_cache(today)
+
+    def _daily_change_for(self, symbol: str, price: Any) -> float | None:
+        """按当天的昨收参考价算当日涨跌。参考价缺失/过期（跨日）或价格无效时返回 None（界面显示 —）。"""
+        entry = self._day_ref.get(str(symbol).upper())
+        if entry is None:
+            return None
+        now = time.time()
+        today = broker_day_key(now, broker_day_offset_hours(now))
+        if entry[0] != today:
+            return None
+        return binance_change_pct(price, entry[1])
+
     def catalog(self) -> list[dict[str, Any]]:
         self._load_meta()
         try:
@@ -558,7 +912,7 @@ class BinanceSource:
             vol = max(0.0, as_float(tk.get("quoteVolume"), 0.0))
             base_vol = max(0.0, as_float(tk.get("volume"), 0.0))
             price = as_float(tk.get("lastPrice"), -1.0)
-            change = as_float(tk.get("priceChangePercent"), 0.0) if tk else None
+            # 不用 ticker 的 priceChangePercent（滚动 24h）：涨幅在最终入选名单确定后按「相对昨收」统一算。
             is_tradfi = meta.get("contractType") == "TRADIFI_PERPETUAL"
             group = "tradfi" if is_tradfi else "crypto"
             if not binance_symbol_allowed(group, vol if tk else None, volume_known):
@@ -571,7 +925,7 @@ class BinanceSource:
                     "display": f"{meta['base']}/USDT", "group": group, "digits": meta["digits"],
                     "description": f"币安 TradFi 永续 · {meta['base']}/USDT" if is_tradfi else f"币安永续 · {meta['base']}/USDT",
                     "price": price if price > 0 else None,
-                    "changePct": change,
+                    "changePct": None,
                     # 24h 成交额（USDT，跨品种可比）与 24h 基础资产成交量；界面按成交额降序并显示缩写。
                     "quoteVolume": vol if tk else None,
                     "volume": base_vol if tk else None,
@@ -597,6 +951,11 @@ class BinanceSource:
         # 入选规则（保证常用品种与自选不丢）只决定「收录哪些」；展示顺序统一按 24 小时成交额
         # 从高到低（普通永续 + TradFi 永续放在同一排序里），没有成交额的排最后。
         result.sort(key=lambda item: (-(item.get("quoteVolume") or 0.0), item["symbol"]))
+        # 涨幅：与 MT5 同口径 —— 相对昨日收盘参考价的当日涨跌（不再用币安的滚动 24h 涨跌幅）。
+        # 只给最终入选目录的品种补昨收参考价：当天已缓存/落盘命中的直接算，缺的并发补拉（有界等待）。
+        self._ensure_day_refs([item["symbol"] for item in result], BINANCE_DAY_REF_WAIT_CATALOG)
+        for item in result:
+            item["changePct"] = self._daily_change_for(item["symbol"], item.get("price"))
         self._catalog = result
         self._catalog_at = time.time()
         return result
@@ -662,6 +1021,7 @@ class BinanceSource:
         except Exception as exc:
             log(f"binance tickers: {exc}")
         out: list[dict[str, Any]] = []
+        rows: list[dict[str, Any]] = []
         for raw in symbols[:200]:
             sym = str(raw).upper()
             if not SYMBOL_RE.match(sym):
@@ -671,14 +1031,20 @@ class BinanceSource:
             if price is None:
                 lp = as_float(tk.get("lastPrice"), -1.0)
                 price = lp if lp > 0 else None
-            change = as_float(tk.get("priceChangePercent"), 0.0) if tk else None
-            item: dict[str, Any] = {"id": f"binance:{sym}", "symbol": sym, "price": price, "changePct": change,
+            # 涨幅不用 ticker 的 priceChangePercent（滚动 24h），下面按「相对昨收」算。
+            item: dict[str, Any] = {"id": f"binance:{sym}", "symbol": sym, "price": price, "changePct": None,
                         "ts": int(self._prices_at * 1000) if self._prices_at else int(time.time() * 1000)}
             # 带上 24h 成交额/成交量，让自选列表里的成交额随报价轮询一起更新；ticker 缺失时不下发（界面保留旧值）。
             if tk:
                 item["quoteVolume"] = as_float(tk.get("quoteVolume"), 0.0)
                 item["volume"] = as_float(tk.get("volume"), 0.0)
                 item["volumeAt"] = int(self._tickers_at * 1000) if self._tickers_at else None
+            rows.append(item)
+        # 涨幅口径：相对昨日收盘参考价（与 MT5 一致）。缺参考价的（首次打开、刚换日）并发补拉并
+        # 只等一小会儿；慢的留在后台，1.4 秒后的下一次报价轮询会自动用上。
+        self._ensure_day_refs([item["symbol"] for item in rows], BINANCE_DAY_REF_WAIT_QUOTES)
+        for item in rows:
+            item["changePct"] = self._daily_change_for(item["symbol"], item.get("price"))
             out.append(item)
         return out
 

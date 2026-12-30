@@ -14,7 +14,7 @@ const ev = (fn, ...args) => page.evaluate(fn, ...args);
 const debugStep = process.env.SMOKE_DEBUG ? (label, data) => console.log('[step]', label, JSON.stringify(data)) : () => {};
 const check = (name, ok, detail) => { R[name] = { ok: !!ok, detail }; debugStep(name, { ok: !!ok, detail }); };
 try {
-  await page.goto(BASE, { waitUntil: 'domcontentloaded' });
+  await page.goto(BASE + '?view=review', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.__reviewDesk && window.__reviewDesk.chart, null, { timeout: 20000 });
   await page.waitForTimeout(800);
 

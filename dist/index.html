@@ -1,9 +1,27 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-view="live">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark" />
+    <style>
+      /* 首帧关键样式：外链样式表尚未到时也不能闪出复盘界面。 */
+      html[data-view="live"] #app { display: none !important; }
+      html[data-view="review"] #app { display: flex !important; }
+    </style>
+    <script>
+      // 在首帧之前定好入口：桌面版直达实盘；?view=review 才进入历史复盘。
+      (function () {
+        try {
+          var view = new URLSearchParams(location.search).get('view');
+          document.documentElement.dataset.view = view === 'review' ? 'review' : 'live';
+          if (localStorage.getItem('trade-review-desk:ui:theme') === 'light') {
+            document.documentElement.dataset.theme = 'light';
+            document.documentElement.style.colorScheme = 'light';
+          }
+        } catch (e) { /* 保持默认入口 */ }
+      })();
+    </script>
     <meta name="description" content="本地交易复盘台：黄金、原油、欧美、日美四个品种的极简画图与复盘回放。" />
     <meta name="theme-color" content="#171b26" />
     <title>复盘台 · 本地交易复盘</title>
@@ -11,8 +29,8 @@
     <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
     <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <script type="module" crossorigin src="/assets/index-D9U5PyBs.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-C2Bxbl_o.css">
+    <script type="module" crossorigin src="/assets/index-NkGuox2L.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-DWwTFPl_.css">
   </head>
   <body>
     <div id="app">
@@ -26,7 +44,6 @@
           </div>
           <div class="brand-text">
             <div class="brand-name">复盘台</div>
-            <div class="brand-sub">本地历史复盘</div>
           </div>
         </div>
 
@@ -135,7 +152,6 @@
               <span>时段</span>
             </button>
             <div class="tb-spacer"></div>
-            <span class="chart-hint" id="chart-hint"></span>
             <button class="btn btn-replay" id="btn-replay" type="button" aria-pressed="false" title="K 线回放：在图表上点一根 K 线作为起点，隐藏后面的行情逐根复盘">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="8.5" /><path d="M10 8.3l5.4 3.7L10 15.7z" fill="currentColor" stroke="none" />
@@ -152,6 +168,7 @@
 
           <div class="chart-stage" id="chart-stage">
             <div id="chart-host"></div>
+            <div class="chart-mini-legend" id="chart-mini-legend" aria-hidden="true"><span id="chart-mini-sym">—</span><span class="flat" id="chart-mini-chg">—</span></div>
 
             <!-- TV 风格悬浮快捷画图栏（星标收藏）：显示在右侧，可自定义增删与拖动排序 -->
             <div id="favorites-bar" class="favorites-bar" aria-label="常用画图工具快捷栏"></div>
@@ -164,7 +181,6 @@
                   </svg>
                 </div>
                 <h2 id="empty-title">还没有历史 K 线</h2>
-                <p id="empty-desc">把 MT5 或券商导出的 K 线 CSV 拖进来，或者点“自动更新数据”从本机 MT5 / 币安读取当前品种的行情。数据只保存在这台电脑的浏览器里。</p>
                 <div class="empty-actions">
                   <button class="btn btn-primary" id="btn-empty-mt5" type="button">
                     <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -175,18 +191,11 @@
                   <button class="btn btn-ghost" id="btn-empty-import" type="button">导入 CSV</button>
                   <button class="btn btn-text" id="btn-empty-demo" type="button">先用演示数据试试</button>
                 </div>
-                <div class="empty-foot">演示数据为模拟行情，仅用于体验画线与回放。本工具不连接实盘、不下单。</div>
               </div>
             </div>
           </div>
 
           <footer class="statusbar">
-            <div class="status-left">
-              <span class="status-dot"></span>
-              <span>本地历史复盘 · 不连实盘</span>
-              <span class="status-sep">·</span>
-              <span>画线与布局自动保存在本机</span>
-            </div>
             <div class="status-right" id="status-info"></div>
           </footer>
         </main>

@@ -2,7 +2,8 @@
  * 币安 USDⓈ-M 永续「只读实盘」服务（第一步：只画线，不下单）。
  *
  * 能力边界：
- *  - 只调用三个查询接口：/fapi/v3/positionRisk（持仓）、/fapi/v1/openOrders（当前挂单）、/fapi/v3/account（账户摘要）。
+ *  - 只调用三个查询接口：/fapi/v3/positionRisk（持仓）、/fapi/v1/openOrders（当前挂单）、/fapi/v3/account（账户摘要）；
+ *    外加公开的 /fapi/v1/time 仅用于对齐签名时间戳（防止本机时钟快/慢几秒就报 -1021 时间偏差）。
  *  - 本文件没有任何下单、撤单、改单、平仓、划转请求；也不导入交易类接口。
  *  - API Key / Secret 只保存在本机 userdata/binance-private.json（以及本进程内存）；
  *    状态接口只返回打码后的 Key，任何接口都不回传 Secret。
@@ -19,7 +20,18 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const WORKER = path.join(ROOT, 'binance_private_worker.py');
 const SYMBOL_RE = /^[A-Z0-9]{3,24}$/;
-const RECV_WINDOW = 5000;
+// 币安允许 recvWindow 最大 60000ms。查询请求经代理发出、三条串行，留足余量避免代理一卡就 -1021。
+const RECV_WINDOW = 15000;
+/**
+ * 币安对签名时间戳的容忍窗口是 ±(recvWindow + 1000ms)。正常时偏移只有几百毫秒，
+ * 但本机系统时钟偶尔会慢/快一两秒（NTP 未同步、虚拟机时钟漂移），或者代理抖动让请求晚到，
+ * 这时 -1021「时间偏差过大」就会冒出来。所以：
+ *  - 先取一次币安服务器时间（/fapi/v1/time），算出「币安时间 - 本机时间」的偏移；
+ *  - 签名时间戳统一用 Date.now() + offset，并且每 TTL 重新对时一次（兼顾本机时钟被改的情况）；
+ *  - 万一还是收到 -1021，就立刻重新对时并重试一次。
+ */
+const CLOCK_TTL_MS = 30_000;
+const CLOCK_FETCH_TIMEOUT_MS = 9_000;
 
 export class PrivateError extends Error {
   constructor(message, { status = 502, code = null } = {}) {
@@ -118,7 +130,7 @@ export function describeBinanceFailure(result) {
   const status = Number(result?.status || 0);
   const table = {
     '-1003': '请求过于频繁，被币安限流（稍后会自动恢复）',
-    '-1021': '本机时间与币安服务器时间偏差过大，请校准系统时间后重试',
+    '-1021': '本机时间与币安服务器时间偏差过大（已自动对时重试仍未通过），请稍后重试或校准系统时间',
     '-1022': '签名校验失败：API Secret / 私钥不正确（或私钥与这个 API Key 不配对）',
     '-2013': '订单不存在',
     '-2014': 'API Key 格式不正确',
@@ -401,6 +413,11 @@ export class BinancePrivateService {
     this.creds = this.loadCreds();
     this.cache = new Map();
     this.inflight = new Map();
+    /** 币安时间 - 本机时间（毫秒）；null 表示尚未对时。 */
+    this.clockOffset = null;
+    this.clockSyncedAt = 0;
+    /** 最近一次 -1021 重试次数（诊断用）。 */
+    this.clockRetries = 0;
     this.sweepTimer = setInterval(() => this.sweep(), Math.min(15_000, Math.max(1000, Math.floor(this.idleMs / 2))));
     this.sweepTimer.unref?.();
   }
@@ -415,6 +432,57 @@ export class BinancePrivateService {
       }
     } catch { /* 读取失败当作未配置 */ }
     return null;
+  }
+
+  /**
+   * 取一次币安服务器时间并更新时钟偏移。用请求前后本机时间的中间值估算单程时延，
+   * 只接受往返耗时合理的样本，避免把一次卡顿的请求当成时钟偏差。
+   */
+  async syncClock(force = false) {
+    const now = Date.now();
+    if (!force && this.clockOffset !== null && now - this.clockSyncedAt < CLOCK_TTL_MS) {
+      return this.clockOffset;
+    }
+    if (!this.worker) this.worker = new PrivateWorker(this.python);
+    let data;
+    try {
+      data = await this.worker.request({ cmd: 'time' }, CLOCK_FETCH_TIMEOUT_MS);
+    } catch (error) {
+      throw new PrivateError(`获取币安服务器时间失败：${error?.message || error}`, { status: 502 });
+    }
+    const serverTime = Number(data?.serverTime);
+    const t0 = Number(data?.t0);
+    const t1 = Number(data?.t1);
+    if (!data?.ok || !Number.isFinite(serverTime) || !Number.isFinite(t0) || !Number.isFinite(t1)) {
+      const info = data ? describeBinanceFailure({ code: data.code ?? null, status: data.status ?? 0, msg: data.msg }) : null;
+      throw new PrivateError(`获取币安服务器时间失败：${info?.message || '币安服务器时间接口暂不可用'}`, { status: 502, code: data?.code ?? null });
+    }
+    const rtt = Math.max(0, t1 - t0);
+    if (rtt > 10_000) {
+      // 往返超过 10 秒的样本没有参考价值：沿用旧偏移；没有旧偏移就报错，不拿一个垃圾样本去签名
+      if (this.clockOffset !== null) return this.clockOffset;
+      throw new PrivateError('获取币安服务器时间超时（往返超过 10 秒），请检查代理 / 网络后重试', { status: 502 });
+    }
+    const offset = Math.round(serverTime - (t0 + t1) / 2);
+    // 只读查询的签名时间戳以币安服务器时间为准：本机时钟慢/快多少都不影响请求通过，
+    // 不需要用户改 Windows 时间或管理员权限。
+    this.clockOffset = offset;
+    this.clockSyncedAt = Date.now();
+    return offset;
+  }
+
+  /** 给签名用的时间戳：本机时间 + 当前偏移。 */
+  signedTimestamp() {
+    return Date.now() + (this.clockOffset ?? 0);
+  }
+
+  /** 对时信息（仅诊断用，不含任何密钥）。 */
+  clockInfo() {
+    return {
+      offsetMs: this.clockOffset,
+      syncedAt: this.clockSyncedAt || null,
+      ttlMs: CLOCK_TTL_MS,
+    };
   }
 
   persist() {
@@ -440,6 +508,7 @@ export class BinancePrivateService {
       apiKey: this.creds ? this.maskKey(this.creds.apiKey) : '',
       keyType: this.creds ? classifySecret(this.creds.apiSecret) : null,
       readOnly: true,
+      clock: this.clockInfo(),
     };
   }
 
@@ -483,22 +552,51 @@ export class BinancePrivateService {
     return this.status();
   }
 
-  async requestRaw(creds, symbol) {
-    if (!this.worker) this.worker = new PrivateWorker(this.python);
-    const ts = Date.now();
-    const requests = [
+  buildSnapshotRequests(creds, symbol, ts) {
+    return [
       { path: '/fapi/v3/positionRisk', query: buildSignedQuery(creds.apiSecret, { symbol, recvWindow: RECV_WINDOW, timestamp: ts }) },
       { path: '/fapi/v1/openOrders', query: buildSignedQuery(creds.apiSecret, { symbol, recvWindow: RECV_WINDOW, timestamp: ts }) },
       { path: '/fapi/v3/account', query: buildSignedQuery(creds.apiSecret, { recvWindow: RECV_WINDOW, timestamp: ts }) },
     ];
+  }
+
+  async requestRaw(creds, symbol) {
+    if (!this.worker) this.worker = new PrivateWorker(this.python);
+    // 签名时间戳 = 本机时间 + 币安时钟偏移。首次/过期才去对时；对时失败不阻止请求（退回当前偏移或本机时间），
+    // 只有币安真的返回 -1021 时才再次强制对时重试。
+    try {
+      await this.syncClock(false);
+    } catch {
+      // 时间接口偶发失败：继续用当前偏移（可能是旧值或 0），让真正的查询去暴露问题
+    }
     this.lastUsed = Date.now();
     let data;
     try {
-      data = await this.worker.request({ cmd: 'snapshot', apiKey: creds.apiKey, requests }, 12_000);
+      data = await this.worker.request({ cmd: 'snapshot', apiKey: creds.apiKey, requests: this.buildSnapshotRequests(creds, symbol, this.signedTimestamp()) }, 15_000);
     } catch (error) {
       throw new PrivateError(error?.message || '币安实盘查询失败', { status: 502 });
     }
-    return Array.isArray(data?.results) ? data.results : [];
+    let results = Array.isArray(data?.results) ? data.results : [];
+    const timedOut = results.filter((r) => !r.ok && String(r.code) === '-1021');
+    if (timedOut.length > 0) {
+      // 说明偏移估算过期（本机时钟刚被改过）或样本有误：强制重新对时，再签一次。
+      let offset;
+      try {
+        offset = await this.syncClock(true);
+      } catch (error) {
+        if (error instanceof PrivateError) throw error;
+        throw new PrivateError('本机时间与币安服务器时间偏差过大，自动对时失败，请校准系统时间后重试', { status: 502, code: -1021 });
+      }
+      this.clockRetries += 1;
+      this.lastUsed = Date.now();
+      try {
+        data = await this.worker.request({ cmd: 'snapshot', apiKey: creds.apiKey, requests: this.buildSnapshotRequests(creds, symbol, Date.now() + offset) }, 15_000);
+      } catch (error) {
+        throw new PrivateError(error?.message || '币安实盘查询失败', { status: 502 });
+      }
+      results = Array.isArray(data?.results) ? data.results : [];
+    }
+    return results;
   }
 
   async snapshot(symbolRaw) {
@@ -508,6 +606,7 @@ export class BinancePrivateService {
     const cached = this.cache.get(symbol);
     if (cached && Date.now() - cached.at < 300) return cached.data;
     if (this.inflight.has(symbol)) return this.inflight.get(symbol);
+    // 对时请求（/fapi/v1/time）与快照请求合并到同一个在途任务里，避免前端每秒轮询时重复对时。
     const task = this.doSnapshot(symbol).finally(() => this.inflight.delete(symbol));
     this.inflight.set(symbol, task);
     return task;
@@ -563,6 +662,9 @@ export class BinancePrivateService {
       this.worker = null;
     }
     this.lastUsed = 0;
+    // worker 重启后缓存的时间戳偏移不再可信，下次请求重新对时。
+    this.clockOffset = null;
+    this.clockSyncedAt = 0;
   }
 
   stop() {

@@ -21,8 +21,13 @@ export function defaultMockState() {
   };
 }
 
-export function startMockBinance({ apiKey = MOCK_KEY, apiSecret = MOCK_SECRET, publicKeyPem = null, keyType = 'ed25519', state = defaultMockState(), failPath = null, failStatus = 500 } = {}) {
+export function startMockBinance({ apiKey = MOCK_KEY, apiSecret = MOCK_SECRET, publicKeyPem = null, keyType = 'ed25519', state = defaultMockState(), failPath = null, failStatus = 500, clockSkewMs = 0 } = {}) {
   const calls = [];
+  const timeCalls = [];
+  // 模拟「币安服务器时间 - 本机时间」的偏差，用来测试客户端自动对时（-1021）。
+  // failTime=true 时时间接口返回 500（模拟 /fapi/v1/time 不可用）。
+  const clock = { skewMs: clockSkewMs, failTime: false };
+  const serverNow = () => Date.now() + clock.skewMs;
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     const send = (status, body) => {
@@ -30,6 +35,13 @@ export function startMockBinance({ apiKey = MOCK_KEY, apiSecret = MOCK_SECRET, p
       res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': raw.length });
       res.end(raw);
     };
+    // 公开时间接口：不需要签名/API Key，供客户端对齐签名时间戳。
+    if (url.pathname === '/fapi/v1/time') {
+      timeCalls.push({ at: Date.now() });
+      if (clock.failTime) { send(500, { code: -1001, msg: 'mock time endpoint down' }); return; }
+      send(200, { serverTime: serverNow() });
+      return;
+    }
     const rawQuery = url.search ? url.search.slice(1) : '';
     const lastAmp = rawQuery.lastIndexOf('&signature=');
     const unsigned = lastAmp >= 0 ? rawQuery.slice(0, lastAmp) : rawQuery;
@@ -54,7 +66,10 @@ export function startMockBinance({ apiKey = MOCK_KEY, apiSecret = MOCK_SECRET, p
     if (req.headers['x-mbx-apikey'] !== apiKey) { send(401, { code: -2015, msg: 'Invalid API-key, IP, or permissions for action.' }); return; }
     if (!signatureOk) { send(400, { code: -1022, msg: 'Signature for this request is not valid.' }); return; }
     const ts = Number(params.timestamp || 0);
-    if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > 60_000) { send(400, { code: -1021, msg: 'Timestamp for this request is outside of the recvWindow.' }); return; }
+    const recvWindow = Number(params.recvWindow || 5000);
+    // 与币安一致：timestamp 比服务器时间超前 1000ms 以上，或落后超过 recvWindow，都报 -1021。
+    if (!Number.isFinite(ts) || ts - serverNow() > 1000) { send(400, { code: -1021, msg: "Timestamp for this request was 1000ms ahead of the server's time." }); return; }
+    if (serverNow() - ts > recvWindow) { send(400, { code: -1021, msg: 'Timestamp for this request is outside of the recvWindow.' }); return; }
     const symbol = params.symbol || 'XAUUSDT';
     if (url.pathname === '/fapi/v3/positionRisk') {
       const amt = Number(state.positionAmt);
@@ -96,6 +111,8 @@ export function startMockBinance({ apiKey = MOCK_KEY, apiSecret = MOCK_SECRET, p
       resolve({
         url: `http://127.0.0.1:${port}`,
         calls,
+        timeCalls,
+        clock,
         state,
         close: () => new Promise((done) => server.close(() => done())),
       });

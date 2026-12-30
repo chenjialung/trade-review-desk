@@ -188,7 +188,6 @@ function renderJournal(): void {
             </span>
             <div>
               <div class="j-title-main">交易日志与复盘笔记</div>
-              <div class="j-title-sub">本机 SQLite 保存 · 自动统计胜率 / 盈亏比 / 期望 / 最大回撤 · 支持备份</div>
             </div>
           </div>
           <div class="j-head-actions">
@@ -324,9 +323,7 @@ function renderOverview(): string {
     return `<div class="j-empty">
       <div class="j-empty-icon">📒</div>
       <h3>还没有交易记录</h3>
-      <p>点右上角「＋ 记一笔交易」，把每次按阿布体系做的单子记下来（品种、方向、入场/出场价、止损、盈亏、风险金额、形态/策略）。<br/>系统会自动算胜率、盈亏比、期望值、Profit Factor、平均 R 与最大回撤，并按品种、策略、星期分组。</p>
       <div class="j-empty-actions"><button class="j-btn j-btn-primary" type="button" data-j-quick="trade">记第一笔交易</button><button class="j-btn j-btn-ghost" type="button" data-j-quick="note">写第一篇复盘笔记</button></div>
-      <p class="j-empty-hint">交易日志保存在本机 <code>userdata/交易复盘.db</code>（SQLite），可用右上角「导出备份」定期另存一份 JSON。</p>
     </div>`;
   }
   const s = statsForTrades(state.trades);
@@ -336,7 +333,6 @@ function renderOverview(): string {
   return `
     <div class="j-section">
       ${statCards(state.trades)}
-      <p class="j-note-line">统计口径：只统计已平仓且填写了净盈亏的交易；胜率 = 盈利笔数 ÷（盈利 + 亏损）；盈亏比 = 平均盈利 ÷ |平均亏损|；期望值 = 胜率×平均盈利 − 败率×|平均亏损|；最大回撤按已平仓交易平仓时间顺序累计权益（起始 10,000）计算。R 仅统计填写了风险金额或 R 倍数的交易。<span class="j-muted">当前已平仓 ${closed} 笔。</span></p>
     </div>
     ${equitySvg(state.trades)}
     <div class="j-section">
@@ -560,7 +556,6 @@ function openTradeModal(trade: TradeRecordEx | null): void {
           </label>
         </div>
         <label class="j-field j-field-full"><span>复盘备注 / 交易理由</span><textarea id="jt-notes" class="j-input j-textarea" rows="4" placeholder="当时看到了什么？为什么进场？止损放哪里？结果如何？做对了什么、下次改进什么？">${esc(trade?.notes ?? '')}</textarea></label>
-        <div class="j-form-hint">提示：填写了风险金额（或 R 倍数）后，R 会自动参与平均 R 统计；未平仓可只填入场信息，平仓后再补出场时间/价格/盈亏即可参与统计。填入出场价而不填盈亏时，可按下方按钮用「价差 × 仓位」估算（不计手续费与合约乘数）。</div>
       </div>
       <div class="j-modal-foot">
         <button class="j-btn j-btn-ghost" type="button" id="jt-calc-pnl" title="用 (出场价 − 入场价) × 方向 × 仓位 估算净盈亏">按价差估算盈亏</button>
@@ -776,7 +771,6 @@ function openOcrConfirmModal(rows: SyncedRow[], skipped: string[]): void {
         <button class="j-close" type="button" data-jm-close title="关闭">✕</button>
       </div>
       <div class="j-modal-body">
-        <div class="j-form-hint">识别结果只是草稿：确认无误后再入库。同一笔（品种 + 开仓价 + 平仓价 + 开仓时间）重复识别不会重复记账。${skipped.length > 0 ? `另有 ${skipped.length} 条因缺少字段被跳过。` : ''}</div>
         <div class="j-table-wrap"><table class="j-table">
           <thead><tr><th></th><th>品种</th><th>方向</th><th>开仓 → 平仓（北京时间）</th><th class="num">开仓价 → 平仓价</th><th class="num">数量</th><th class="num">已实现盈亏</th></tr></thead>
           <tbody>${body}</tbody>
@@ -950,7 +944,6 @@ function openNoteModal(note: ReviewNote | null): void {
         <label class="j-field j-field-full"><span>标题</span><input id="jn-title" class="j-input" type="text" placeholder="如：12月18日 黄金回踩EMA20 复盘" value="${esc(note?.title ?? '')}" /></label>
         <label class="j-field j-field-full"><span>正文（Markdown：## 小标题、- 列表、**加粗**）</span><textarea id="jn-content" class="j-input j-textarea j-textarea-lg" rows="14" placeholder="## 今日交易总结&#10;- 做对了什么：&#10;- 做错了什么：&#10;## 明日计划&#10;- ">${esc(note?.contentMarkdown ?? '')}</textarea></label>
         <label class="j-field j-field-full"><span>关联交易（可多选）</span><select id="jn-linked" class="j-input j-multi" multiple size="4">${tradeOptions}</select></label>
-        <div class="j-form-hint">也可以先保存笔记，之后再从交易表单点「＋ 复盘笔记」或在这里关联交易。</div>
       </div>
       <div class="j-modal-foot">
         ${!isEdit ? `<button class="j-btn j-btn-ghost" type="button" id="jn-template" title="生成盘前/盘后复盘模板">填入模板</button>` : ''}

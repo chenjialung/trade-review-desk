@@ -58,7 +58,7 @@ try {
   check('06_从黑白切回彩色：纯白背景保留，K 线恢复原绿红配色（不是蓝蜡烛）', Object.entries(EXPECT_WHITE).every(([k, v]) => s.styles[k] === v) && Object.entries(EXPECT_ORIGINAL).every(([k, v]) => s.styles[k] === v), { bg: s.styles['background.color'], up: s.styles['series.candlestick.upColor'], down: s.styles['series.candlestick.downColor'], volumeUp: s.styles['volume.upColor'], lastUp: s.styles['lastPrice.upColor'] });
 
   // 浅色历史复盘主图：同样纯白背景 + 原 K 线颜色
-  await page.goto(BASE, { waitUntil: 'domcontentloaded' });
+  await page.goto(BASE + '?view=review', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.__reviewDesk && window.__reviewDesk.chart, null, { timeout: 30000 });
   await page.waitForTimeout(1600);
   const ms = await page.evaluate((keys) => { const q = (s) => document.querySelector(s); const c = window.__reviewDesk.chart; const styles = {}; for (const k of keys) { try { styles[k] = c.getStyleValue(k); } catch { styles[k] = 'ERR'; } } const cs = (s, p) => q(s) ? getComputedStyle(q(s))[p] : null; return { theme: document.documentElement.getAttribute('data-theme'), bodyBg: cs('body', 'backgroundColor'), topbar: cs('.topbar', 'backgroundColor'), styles }; }, KEYS);

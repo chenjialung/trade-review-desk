@@ -5,19 +5,19 @@
 
 html[data-theme="light"] {
   --bg: #ffffff;
-  --bg-deep: #f4f8ff;
+  --bg-deep: #ffffff;
   --panel: #ffffff;
-  --panel-2: #f4f8fe;
+  --panel-2: #ffffff;
   --line: #dbe8f8;
-  --line-soft: #e8f1fc;
+  --line-soft: #edf4fc;
   --text: #142b47;
   --text-dim: #3a5578;
   --text-faint: #7890b0;
   --accent: #2563eb;
   --accent-soft: rgba(37, 99, 235, 0.10);
-  --up: #0e9f8e;
-  --down: #e04545;
-  --warn: #c77a00;
+  --up: #0f9d7a;
+  --down: #d93f4b;
+  --warn: #b47a12;
   --draw-accent: #2563eb;
 }
 
@@ -339,3 +339,158 @@ html[data-theme="light"] .review-tool-title { color: #111827; }
 html[data-theme="light"] .review-tool-body,
 html[data-theme="light"] .review-tool-frame { background: #f3f5f9; }
 html[data-theme="light"] .review-tool-error b { color: #b91c1c; }
+
+/* ═══════════════════════════════════════════════════════════════
+   与实盘同步的「纯白 · 白蓝极简」表面（最后统一覆盖，确保底色不残留灰蓝/米色）
+   只作用于历史复盘 #app 和浅色主题；深色主题仍保持原样。
+   ═══════════════════════════════════════════════════════════════ */
+html[data-theme="light"] #app { background: #ffffff; }
+html[data-theme="light"] #app .topbar,
+html[data-theme="light"] #app .drawbar,
+html[data-theme="light"] #app .chart-area,
+html[data-theme="light"] #app .chart-toolbar,
+html[data-theme="light"] #app .chart-stage,
+html[data-theme="light"] #app .statusbar {
+  background: #ffffff;
+}
+html[data-theme="light"] #app .topbar { border-bottom-color: #edf4fc; }
+html[data-theme="light"] #app .drawbar { border-right-color: #edf4fc; }
+html[data-theme="light"] #app .chart-toolbar { border-bottom-color: #edf4fc; }
+html[data-theme="light"] #app .statusbar { border-top-color: #edf4fc; }
+
+/* 顶栏按钮与品种标签：白底细描边，hover 才出现很淡的蓝白底。 */
+html[data-theme="light"] #app .btn-ghost {
+  background: #ffffff;
+  border-color: #dbe8f8;
+  color: #3a5578;
+}
+html[data-theme="light"] #app .btn-ghost:hover {
+  background: #f4f8fe;
+  border-color: #bcd2ef;
+  color: #142b47;
+}
+html[data-theme="light"] #app .btn-text { color: #3a5578; }
+html[data-theme="light"] #app .btn-text:hover { color: #142b47; background: #f4f8fe; }
+html[data-theme="light"] #app .instruments {
+  background: #f5f9ff;
+  border-color: #edf4fc;
+}
+html[data-theme="light"] #app .inst-btn:hover { color: #142b47; background: rgba(37, 99, 235, 0.06); }
+html[data-theme="light"] #app .inst-btn.active {
+  background: #e7f0fd;
+  color: #142b47;
+  box-shadow: none;
+}
+html[data-theme="light"] #app .inst-btn.active .inst-code { color: #3a5578; }
+html[data-theme="light"] #app .brand-name { color: #142b47; }
+
+/* 左侧画图工具与周期/指标条：对齐实盘的 --lv-* 白蓝配色。 */
+html[data-theme="light"] #app .tool-btn { color: #7890b0; }
+html[data-theme="light"] #app .tool-btn:hover { background: #f4f8fe; color: #142b47; }
+html[data-theme="light"] #app .tool-btn.active {
+  background: rgba(37, 99, 235, 0.10);
+  color: #1f5fc9;
+  box-shadow: 0 0 0 1px rgba(37, 99, 235, 0.35) inset;
+}
+html[data-theme="light"] #app .draw-active-name { color: #1f5fc9; }
+html[data-theme="light"] #app .tool-groups { scrollbar-color: #cbd5e1 transparent; }
+html[data-theme="light"] #app .tool-groups-title { color: #7890b0; }
+html[data-theme="light"] #app .tool-groups-collapse { color: #7890b0; }
+html[data-theme="light"] #app .tool-groups-collapse:hover { color: #142b47; background: #f4f8fe; }
+html[data-theme="light"] #app .tool-group + .tool-group { border-top-color: #edf4fc; }
+html[data-theme="light"] #app .tool-group-head:hover { color: #142b47; background: #f4f8fe; }
+html[data-theme="light"] #app .tf-group {
+  background: #f5f9ff;
+  border-color: #edf4fc;
+}
+html[data-theme="light"] #app .tf-btn {
+  color: #3a5578;
+  font-family: var(--font);
+  font-weight: 600;
+}
+html[data-theme="light"] #app .tf-btn:hover { color: #142b47; background: rgba(37, 99, 235, 0.06); }
+html[data-theme="light"] #app .tf-btn.active {
+  background: #e7f0fd;
+  color: #142b47;
+  box-shadow: none;
+}
+html[data-theme="light"] #app .indicator-chip {
+  border-color: #dbe8f8;
+  color: #3a5578;
+}
+html[data-theme="light"] #app .indicator-chip:hover { color: #142b47; background: #f4f8fe; }
+html[data-theme="light"] #app .indicator-chip.active {
+  color: #b47a12;
+  border-color: rgba(240, 192, 90, 0.45);
+  background: rgba(240, 192, 90, 0.10);
+}
+html[data-theme="light"] #app .btn-replay { color: #3a5578; border-color: #dbe8f8; }
+html[data-theme="light"] #app .btn-replay:hover { color: #142b47; background: #f4f8fe; }
+html[data-theme="light"] #app .btn-replay[aria-pressed="true"] {
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.10);
+  border-color: rgba(37, 99, 235, 0.45);
+}
+html[data-theme="light"] #app .status-right .pill { color: #7890b0; }
+html[data-theme="light"] #app .status-right .pill b { color: #3a5578; }
+
+/* 右侧快捷画图栏：与实盘悬浮工具条的纯白、淡蓝描边保持一致。 */
+html[data-theme="light"] #app .favorites-bar,
+html[data-theme="light"] #app .favorites-bar.collapsed {
+  background: rgba(255, 255, 255, 0.95);
+  border-color: #dbe8f8;
+  box-shadow: 0 4px 16px rgba(30, 45, 75, 0.12);
+}
+html[data-theme="light"] #app .favorites-bar .fav-bar-title { color: #142b47; }
+html[data-theme="light"] #app .favorites-bar .fav-bar-mini-title { color: #7890b0; }
+html[data-theme="light"] #app .favorites-bar .fav-bar-toggle {
+  border-bottom-color: #edf4fc;
+  color: #7890b0;
+}
+html[data-theme="light"] #app .favorites-bar .fav-bar-action {
+  background: #f4f8fe;
+  border-color: #dbe8f8;
+  color: #3a5578;
+}
+html[data-theme="light"] #app .favorites-bar .fav-bar-action:hover {
+  background: #e7f0fd;
+  border-color: #bcd2ef;
+  color: #142b47;
+}
+html[data-theme="light"] #app .favorites-bar .fav-chip { color: #3a5578; }
+html[data-theme="light"] #app .favorites-bar .fav-chip:hover { color: #142b47; background: #f4f8fe; }
+html[data-theme="light"] #app .favorites-bar .fav-chip.active { color: #1f5fc9; }
+html[data-theme="light"] #app .favorites-bar .fav-chip-icon {
+  background: #f4f8fe;
+  border-color: #edf4fc;
+}
+
+/* TradeCanvas 图表库本身也切到实盘那套白底 + 淡蓝变量（原来沿用了库默认的暖灰/米色）。 */
+html[data-theme="light"] #app .tcw-root[data-tcw-theme="light"] {
+  color: #17365c;
+  background: #ffffff;
+  --tcw-bg: #ffffff;
+  --tcw-bg-surface: #ffffff;
+  --tcw-bg-elevated: #ffffff;
+  --tcw-bg-overlay: rgba(255, 255, 255, 0.92);
+  --tcw-border: #dbe8f8;
+  --tcw-border-strong: #bcd2ef;
+  --tcw-tooltip-bg: #17365c;
+  --tcw-tooltip-fg: #ffffff;
+  --tcw-text: #17365c;
+  --tcw-text-dim: #3a5578;
+  --tcw-text-muted: #7890b0;
+  --tcw-accent: #2563eb;
+  --tcw-accent-hover: #1d4ed8;
+  --tcw-accent-ink: #ffffff;
+  --tcw-accent-soft: rgba(37, 99, 235, 0.10);
+  --tcw-accent-glow: rgba(37, 99, 235, 0.16);
+  --tcw-accent-line: rgba(37, 99, 235, 0.45);
+  --tcw-hover-bg: rgba(37, 99, 235, 0.06);
+  --tcw-active-bg: rgba(37, 99, 235, 0.10);
+  --tcw-divider: #e6effb;
+  --tcw-shadow-sm: 0 1px 2px rgba(37, 99, 235, 0.06);
+  --tcw-shadow-md: 0 4px 12px rgba(37, 99, 235, 0.08), 0 1px 3px rgba(37, 99, 235, 0.05);
+  --tcw-shadow-lg: 0 12px 36px rgba(37, 99, 235, 0.12), 0 4px 12px rgba(37, 99, 235, 0.07);
+  --tcw-shadow-xl: 0 24px 64px rgba(37, 99, 235, 0.16), 0 12px 24px rgba(37, 99, 235, 0.08);
+}

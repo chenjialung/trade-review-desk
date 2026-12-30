@@ -27,9 +27,19 @@ function check(name, ok, detail) {
 }
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function getJson(pathname, timeoutMs = 45000) {
-  const res = await fetch(new URL(pathname, BASE), { signal: AbortSignal.timeout(timeoutMs) });
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${pathname.slice(0, 60)}`);
-  return res.json();
+  // Node 的 fetch（undici）会复用 keep-alive 连接。上面 execFileSync 同步跑探针约 20 秒期间事件循环被占住，
+  // 服务端早已回收空闲连接；恢复后第一次 fetch 可能拿到这条死连接，报 TypeError: fetch failed（ECONNRESET）。
+  // 只对这种传输层失败换新连接重试（不改任何断言）；HTTP 错误 / 超时 / JSON 解析错误照旧直接抛出。
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const res = await fetch(new URL(pathname, BASE), { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) throw new Error(`HTTP ${res.status} ${pathname.slice(0, 60)}`);
+      return await res.json();
+    } catch (error) {
+      if (!(error instanceof TypeError) || attempt >= 2) throw error;
+      await wait(150);
+    }
+  }
 }
 
 /** 券商交易日界（券商服务器当地零点）的 UTC 毫秒时间戳；offsetHours：冬令时 +2 / 夏令时 +3 */
@@ -147,11 +157,13 @@ try {
   const ev = (fn, arg) => page.evaluate(fn, arg);
 
   await page.goto(BASE, { waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => window.__reviewDesk && window.__reviewDesk.chart, null, { timeout: 25000 });
-  await wait(400);
-  await page.click('#btn-live');
-  await page.waitForSelector('#live-overlay', { timeout: 15000 });
-  await page.waitForFunction(() => window.__liveDesk && window.__liveDesk.chart && window.__liveDesk.chart.getData().length > 100, null, { timeout: 35000 });
+  // 根地址现在默认直接进入实时看盘（旧版先停在复盘首屏、需要点 #btn-live）；两种入口都兼容。
+  await page.waitForFunction(() => !!document.getElementById('live-overlay') || (window.__reviewDesk && window.__reviewDesk.chart), null, { timeout: 30000 });
+  if (!(await ev(() => !!document.getElementById('live-overlay')))) {
+    await page.click('#btn-live');
+    await page.waitForSelector('#live-overlay', { timeout: 15000 });
+  }
+  await page.waitForFunction(() => window.__liveDesk && window.__liveDesk.chart && window.__liveDesk.chart.getData().length > 100, null, { timeout: 45000 });
   await page.waitForFunction(() => document.querySelectorAll('#live-overlay .live-row').length >= 10, null, { timeout: 20000 });
   await wait(800);
 

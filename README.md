@@ -20,16 +20,17 @@
 ## 功能一览
 
 ### 实时看盘
-- **MT5 + 币安** 两个行情源：MT5 外汇 / 黄金 / 白银 / 原油 / 指数（按本机 MT5 目录），币安 USDⓈ-M 永续合约（小时 / 日线涨跌幅、24h 成交额、品种图标）。
+- **MT5 + 币安** 两个行情源：MT5 外汇 / 黄金 / 白银 / 原油 / 指数（按本机 MT5 目录），币安 USDⓈ-M 永续合约（当日涨跌幅、24h 成交额、品种图标）。币安品种的涨幅与 MT5 同口径——**相对昨日收盘价的当日涨跌**（券商交易日零点换日：冬令时北京时间 06:00、夏令时 05:00），不再是币安的滚动 24 小时涨跌幅；24h 成交额、成交量与按成交额排序仍来自币安 24hr ticker，当天昨收参考价缓存在 `userdata/live-binance-day-ref.json`。
 - 多品种自选列表：默认分「当前关注 · 波段交易区」「待观察区」两组，支持**拖动品种排序、跨分组拖动、拖动分组标题调整分组顺序**、隐藏/展开分组，状态持久保存。
 - 图表功能：1m / 5m / 15m / 30m / 1H / 4H / 1D 周期切换，EMA20，均线极简图例（品种名 + 涨幅%），US500 只显示美股常规交易时段（纽约 09:30–16:00，自动夏令时）。
+- **每 4 根计数**：行情图每 4 根 K 线在最低价下方标一次数字（4、8、12…）。分钟级每个交易日第一根重新数（连续 24/7 市场按北京时间自然日，有休市缺口的市场按休市后第一根，US500 跨北京零点不会误重置）；小时级每周第一根重新数；日线每年第一根重新数。它是只读覆盖层，不会进入画线列表；在图表空白处右键可勾选/取消「每4根计数」，开关会持久保存（实时看盘与历史复盘共用）。
 - 画线工具：趋势线、水平线、平行通道、矩形、斐波那契回撤/扩展、多头/空头仓位、文本、画笔、测量等；支持选中后按 `Delete` 删除、`Ctrl+Z` / `Ctrl+Y` 撤销重做、右键改样式。
 - 图表样式：深色主题 / 浅色纯白主题；黑白 K 线模式（TradingView 风格空心白蜡烛 + 细黑描边 + 墨黑阴线）；右键菜单可切换成交量、EMA20、黑白 K 线、品种栏、工具条等。
 - 价格提醒：按品种 + 方向 + 目标价设置，支持桌面通知 / 提示音，可选微信推送（Server酱 Turbo / PushPlus，需自行配置，不随仓库附带）。
 
 ### 币安实盘只读层（可选）
 - 在实时看盘的「币安实盘」里填入**只读** API Key 后，可在图上画出币安 USDⓈ-M 永续的持仓线与挂单线。
-- 只调用持仓 / 挂单查询接口；密钥仅保存在本机 `userdata/binance-private.json`，不进入代码仓库或任何对话框、日志。
+- 只调用持仓 / 挂单 / 账户三个查询接口（外加币安公开的 `/fapi/v1/time` 仅用于对齐签名时间戳，避免本机时钟快慢几秒就报 -1021 时间偏差）；密钥仅保存在本机 `userdata/binance-private.json`，不进入代码仓库或任何对话框、日志。
 
 ### 历史复盘
 - 本地 K 线库（IndexedDB）+ 多品种历史复盘图表：EMA20、时段标记、交易记录叠加（入场/出场箭头与持仓区间）、K 线逐根回放、回放进度记忆。
@@ -42,7 +43,7 @@
 - 支持导出复盘报告 Markdown、JSON 备份导出/导入；内置 `journal-core`（纯 TypeScript 统计内核，零运行时依赖）。
 
 ### 桌面体验
-- 打包后的 `复盘台.exe` 默认直接进入实时看盘（`?view=live`）。
+- 打包后的 `复盘台.exe` 默认直接进入实时看盘（`?view=live`）；点击「实时看盘」时的一键就绪只会在需要时打开本机 MT5，不启动或修改任何代理设置。
 - 记住上次关闭时的窗口位置、大小、是否最大化；窗口标题栏固定白底深蓝字。
 - WebView2 后台不降频（最小化 / 遮挡时行情仍刷新）。
 - 桌面图标与网页 favicon：白底圆角方块 + 三根由浅到深的蓝色 K 线（`#93c5fd → #3b82f6 → #1d4ed8`），极简白蓝。
@@ -59,7 +60,8 @@
 | `backup/`、`backups/`、`build-exe/`、`node_modules/`、`__pycache__/` | 本地备份、构建中间产物与依赖缓存（可重新生成） |
 | `docs/`、`artifacts/`、`_research/`、个人报告 | 本机开发记录、测试截图与研究资料 |
 
-- 公开树已移除开发者本机路径、私人代理启动脚本与真实界面截图（截图会暴露自选品种和界面布局）；`live_launcher.mjs` 仅保留兼容占位。公开版不会自动启动或重启任何代理程序，请自行准备 MT5 终端与网络环境，其余看盘、复盘、日志、提醒功能不受影响。
+- 公开树已移除开发者本机路径与真实界面截图（截图会暴露自选品种和界面布局）；`launcher.py` 只从 PATH / 常见安装目录查找 Node.js，MT5 路径通过 `MT5_EXE_PATH`（一键就绪）或 `MT5_TERMINAL_PATH`（Python 桥接）指定，也可按需修改源码里的候选路径。
+- 一键就绪（`live_launcher.mjs` / `live_launcher.ps1`）只负责在 MT5 未运行时打开它，不会启动、重启或改写任何代理设置；如使用网络代理请自行启动。
 - 运行后的一切数据都在你自己的电脑上；删除 `userdata/` 即恢复出厂空状态（**不可恢复，先备份**）。
 - 项目目前仅做行情查看、记录、统计和提醒，不构成投资建议，也不提供任何交易执行功能。
 
@@ -82,16 +84,17 @@
 ├─ server.mjs                  # 本地 HTTP 服务：静态页面 + /api/*（行情、交易日志 SQLite、提醒）
 ├─ live_service.mjs            # 实时行情 worker 管理（MT5 / 币安两个 Python worker）
 ├─ live_worker.py              # MT5 / 币安实时 K 线与报价
-├─ live_launcher.mjs           # 「一键就绪」兼容占位（公开版不含本机代理启动配置）
+├─ live_launcher.mjs / live_launcher.ps1 # 一键就绪：检查 / 打开本机 MT5（不改系统代理）
 ├─ mt5_bridge.py / mt5_deals.py# 历史 K 线 / 历史成交（只读）
 ├─ binance_bridge.py           # 币安公开行情 K 线（只读，自动识别系统代理）
-├─ binance_private.mjs / binance_private_worker.py # 币安只读实盘（持仓 / 挂单查询）
+├─ binance_private.mjs / binance_private_worker.py # 币安只读实盘（持仓 / 挂单 / 账户查询）
 ├─ alert_service.mjs / alert_notify.py # 价格警报引擎与桌面通知
 ├─ ocr_bridge.py               # 可选：币安成交截图本地 OCR（RapidOCR）
 ├─ src/                        # 前端源码（main.ts、live/live-panel.ts、pure-white-chart.ts …）
 ├─ src/live/monochrome-candle-outline.ts # 黑白空心蜡烛描边插件
+├─ src/live/four-bar-number-indicator.ts # 每 4 根计数覆盖层
 ├─ journal-core/               # 本地交易日志统计内核（review-journal-core）
-├─ scripts/                    # 图标生成、E2E 测试、开发辅助脚本
+├─ scripts/                    # 图标生成、E2E 测试、本地备份脚本
 ├─ assets/ public/             # 应用图标、favicon、币安品种图标（public/crypto-icons）
 ├─ dist/                       # 已构建前端（可 npm run build 重新生成）
 ├─ index.html / package.json / tsconfig.json / vite.config.ts
@@ -131,16 +134,17 @@ python launcher.py
 node server.mjs            # http://127.0.0.1:4173/
 ```
 
-- 浏览器根地址 `http://127.0.0.1:4173/` 打开历史复盘页；`http://127.0.0.1:4173/?view=live` 自动进入实时看盘。
-- 桌面 exe 启动固定使用 `?view=live`，打开即是实时看盘。
+- 浏览器根地址 `http://127.0.0.1:4173/` 默认直接进入实时看盘（主界面）；历史复盘不再先行初始化，只有点实盘里的「复盘」按钮才切换。
+- 需要直接进入历史复盘时用 `http://127.0.0.1:4173/?view=review`；桌面 exe 启动使用 `?view=live`，同样首屏直达实盘。
+- 实盘普通状态下 `Esc` 只取消画线、关闭弹层，不会退出或切回复盘；界面切换只走实盘「复盘」与复盘顶栏「实时看盘」两个明确按钮。
 
 ### 可选配置（按需）
 
 | 目的 | 做法 |
 | --- | --- |
-| 本机 MT5 路径不同 | 设置环境变量 `MT5_TERMINAL_PATH=C:\你的路径\terminal64.exe`（Python 桥接使用）；也可按需修改 `mt5_bridge.py` / `mt5_deals.py` 的候选路径 |
+| 本机 MT5 路径不同 | 设置环境变量 `MT5_EXE_PATH=C:\你的路径\terminal64.exe`（桌面一键就绪使用）或 `MT5_TERMINAL_PATH=C:\你的路径\terminal64.exe`（Python 桥接使用）；也可按需修改 `mt5_bridge.py` / `mt5_deals.py` 的候选路径 |
 | Python 不在 PATH | 设置环境变量 `PYTHON_PATH=C:\...\python.exe` |
-| 改本地端口 / 仅本机访问 | `server.mjs` 支持 `HOST`、`PORT`；桌面版默认固定 `127.0.0.1:4173` |
+| 改本地端口 / 仅本机访问 | `server.mjs` 支持 `HOST`、`PORT`（只允许回环地址）；桌面版默认固定 `127.0.0.1:4173` |
 | 数据目录搬家 | `REVIEW_DB_PATH`（交易日志数据库路径）、`REVIEW_CHARTS_DIR`（复盘图目录） |
 | 币安实盘只读层 | 启动后在实时看盘顶栏点「币安实盘」，按弹层提示填入**只读** API Key / Secret（仅保存在本机 `userdata/binance-private.json`，不会上传） |
 | 微信推送（可选） | 在价格警报的推送配置里选择 Server酱 Turbo 或 PushPlus 并填写自己的 SendKey / Token；不配置则只使用本地桌面提醒 / 提示音 |
@@ -167,7 +171,11 @@ Copy-Item "build-exe\dist\复盘台.exe" ".\复盘台.exe" -Force
 ```powershell
 $env:REVIEW_DESK_URL = "http://127.0.0.1:4173/"
 
+node scripts/test-four-bar-count.mjs          # 每 4 根计数：日 / 周 / 年重置与美股时段
 node scripts/test-light-pure-white.mjs       # 浅色纯白背景 + K 线原色 + 黑白模式 + 深色不受影响
+node scripts/test-live-primary-ui.mjs        # 首屏实盘 / Esc / 按钮切换 / 解释文案清理 / 复盘视觉同步
+node scripts/test-review-session-clean.mjs   # 复盘纯白画布（无灰色压暗带）+ 美盘 22:30（冬令时）时段标注
+node scripts/test-review-context.mjs         # 讲盘陪审团取图接口：owner 隔离、关闭清理
 node scripts/test-symbol-icons-mono.mjs      # 品种图标、黑白空心蜡烛与描边插件
 node scripts/test-live-minimal-text.mjs      # 极简界面文字 / 图标显示
 node scripts/test-drawing-undo-redo.mjs      # 画线撤销重做
@@ -185,16 +193,20 @@ node scripts/test-live-mode.mjs              # 实时看盘端到端主流程
 
 **程序源码：** 从 GitHub 重新克隆，或解压本地备份 zip，执行 `npm install && npm run build`；已有 `dist/` 与 `复盘台.exe` 时可直接运行。
 
-**自动化参考：** 仓库里的 [`scripts/backup_local.py`](scripts/backup_local.py) 可按时间戳生成本机完整快照、ZIP 与 SHA-256 清单；它只读写本机目录，不会上传任何内容。
+**自动化参考：** 仓库里的 [`scripts/backup_local.py`](scripts/backup_local.py) 可直接运行，按时间戳生成本机完整快照、ZIP 与 SHA-256 清单；它只读写本机目录，不会上传任何内容。
+
+建议把整个项目文件夹（程序与 `userdata/` 一起）放在独立、固定的目录，升级或重装其他软件时不要删除它；并且定期把 `userdata/` 备份到另一个磁盘。
 
 ## 已知限制
 
 - 仅支持 **Windows**（MT5 桥接与 WebView2 桌面版都是 Windows 专属）；行情来源依赖本机 MT5 终端或网络访问币安，断网/券商维护/休市时相应品种不可用。
-- 公开版不附带作者本机的一键启动代理脚本；「实时看盘」仍可直接打开，但需先自行启动 MT5 / 网络代理。
+- 一键就绪只负责打开 MT5，不启动或修改任何代理设置；请自行准备网络代理（如需要）。
 - 只读工具：不下单、不改单、不平仓、不接管账户；币安实盘层仅根据持仓/挂单画线，需自行使用**只读** API Key。
 - 多用户 / 多显示器高 DPI 边界情况未做完整覆盖；窗口位置会在显示器变化时自动回退到主屏。
 - 交易日志统计口径以 `journal-core` 文档和源码为准；历史数据与实时数据来自不同源时可能存在秒级/微小差异。
 - 本项目为个人自用工具，按现状提供，不附带任何明示或暗示担保；行情数据与第三方服务请遵守各自条款。
+
+补充联动：实时看盘前端会在本机内存发布当前只读图表快照，`GET /api/review-context` 可取得当前品种、周期、图表内 K 线、画线对象和原生图表截图（不写复盘台数据）。这是给本机「讲盘陪审团」直连读取用的；关闭实时看盘后该内存快照自动清空。
 
 ---
 

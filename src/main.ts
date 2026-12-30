@@ -44,6 +44,8 @@ import { DrawingDefaultsKeeper } from './drawing-defaults';
 import { DrawingHistory } from './drawing-history';
 import { deleteSelectedDrawings as deleteSelectedDrawingsFromChart, isPlainDeleteKey } from './delete-selected-drawings';
 import { applyPureWhiteChartStyle } from './pure-white-chart';
+import { registerMonochromeCandleOutline } from './live/monochrome-candle-outline';
+import { registerFourBarNumberOverlay } from './live/four-bar-number-indicator';
 import { migrateChartRiskRewards, registerRiskRewardRLabels } from './risk-reward-labels';
 import { SESSION_INDICATOR_ID, createSessionIndicatorPlugin } from './session-indicator';
 import { closeJournal, isJournalOpen, openJournal, quickAddTrade, setTradeJumpHandler } from './journal-ui';
@@ -139,6 +141,12 @@ function loadSavedTheme(): UiTheme {
   }
 }
 let appTheme: UiTheme = loadSavedTheme();
+/** 与实时看盘共用同一个黑白 K 线偏好：在实盘里切换后，历史复盘也保持同一风格。 */
+const MONOCHROME_STORAGE_KEY = 'trade-review-desk:live:ui:monochrome-v1';
+let monochromeEnabled = readUiFlag(MONOCHROME_STORAGE_KEY, false);
+/** 与实时看盘共用同一个「每4根计数」开关。 */
+const FOUR_BAR_COUNT_STORAGE_KEY = 'trade-review-desk:live:ui:four-bar-count-v1';
+let fourBarCountVisible = readUiFlag(FOUR_BAR_COUNT_STORAGE_KEY, true);
 let replayActive = false;
 /** 程序内部切换品种 / 周期 / 刷新数据时短暂停掉回放，不算用户点了「退出回放」 */
 let replayTransition = false;
@@ -195,6 +203,42 @@ function stripOverlayDrawings(layout: unknown): unknown {
     return node;
   };
   return walk(layout);
+}
+
+/**
+ * 复盘画布不再使用图表库的「非交易时段压暗」底色。
+ * 旧版本把 sessionShadingVisible:true 同时保存在图表设置和每个品种的布局里；
+ * 载入/保存时统一剥掉，防止旧存档把它重新打开，留下一条条灰色竖带。
+ */
+function withoutSessionShading<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((item) => withoutSessionShading(item)) as T;
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = key === 'sessionShadingVisible' ? false : withoutSessionShading(item);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+const REVIEW_CHART_SETTINGS_KEY = 'trade-review-desk:chart-settings';
+
+/** 清掉旧图表全局设置里保存的压暗开关（否则每个品种会继承旧的 true）。 */
+function sanitizeReviewChartSettingsStorage(): void {
+  try {
+    const raw = localStorage.getItem(REVIEW_CHART_SETTINGS_KEY);
+    if (!raw) return;
+    const cleaned = withoutSessionShading(JSON.parse(raw) as unknown);
+    const next = JSON.stringify(cleaned);
+    if (next !== raw) localStorage.setItem(REVIEW_CHART_SETTINGS_KEY, next);
+  } catch { /* 损坏的旧设置不影响启动 */ }
+}
+
+/** 图表就绪/恢复布局后都强制关闭压暗（双保险，避免恢复顺序把灰带带回来）。 */
+function disableReviewSessionShading(): void {
+  if (!chart) return;
+  try { chart.setSessionShadingVisible(false); } catch { /* ignore */ }
 }
 
 function clearOverlayDrawings(): void {
@@ -343,15 +387,6 @@ function buildTradeMarks(trade: TradeRecordEx, symbol: InstrumentId): StoredTrad
     }
     : null;
   return { zone, markers, updatedAt: Date.now() };
-}
-
-/** 交易时段底色：北京时间 12:00–23:30 亮，其余时间压暗（美盘早盘 + 欧盘尾段） */
-function applySessionShading(): void {
-  if (!chart) return;
-  try {
-    chart.setSessionShadingConfig({ startMinute: 12 * 60, endMinute: 23 * 60 + 30, timeZone: 'Asia/Shanghai' });
-    chart.setSessionShadingVisible(true);
-  } catch { /* ignore */ }
 }
 
 /**
@@ -707,12 +742,10 @@ function renderSymbolsPopover(): void {
   pop.innerHTML = `
     <div class="sym-pop-head">
       <div class="sym-pop-title">顶部显示的品种</div>
-      <div class="sym-pop-hint">点一下切换显示 / 隐藏；隐藏不会删数据、画线和回放</div>
     </div>
     <div class="sym-pop-list">${rows}</div>
     <div class="sym-pop-foot">
       <button class="btn btn-mini" type="button" data-sym-action="show-all"${hiddenCount === 0 ? ' disabled' : ''}>全部显示</button>
-      <span class="sym-pop-foot-note">以后新增品种会自动出现在这里</span>
     </div>`;
 }
 
@@ -881,24 +914,7 @@ function renderToolButtons(): void {
 }
 
 function updateHint(): void {
-  const hint = $('chart-hint');
-  if (!datasets.has(activeSymbol)) {
-    hint.textContent = '';
-    return;
-  }
-  if (replayActive) {
-    hint.textContent = '回放中：底部回放条播放 / 逐根前进；切周期、切品种都不会退出，要结束点红色「退出回放」';
-    return;
-  }
-  const meta = TOOL_MAP[activeTool] ?? TOOL_MAP['select']!;
-  const extra = activeTool === 'longPosition'
-    ? '（止损在入场下方：自动生成止盈，1:2 盈损比；拖右端改时长，拖目标/止损线改价位）'
-    : activeTool === 'shortPosition'
-      ? '（止损在入场上方：自动生成止盈，1:2 盈损比；拖右端改时长，拖目标/止损线改价位）'
-      : '';
-  hint.textContent = activeTool === 'select'
-    ? '十字光标 · 滚轮缩放 · 拖拽平移'
-    : `${meta.hint}${extra}（Esc 取消）`;
+  // 图表操作说明已按极简界面要求移除；保留空实现供各状态同步处调用。
 }
 
 function updateEmaButton(): void {
@@ -940,10 +956,84 @@ function applyTheme(theme: UiTheme, persist = true): void {
   }
   if (chart) {
     try { chart.setTheme(theme); } catch { /* ignore */ }
-    applyPureWhiteChartStyle(chart, theme === 'light');
+    applyReviewChartStyle();
     applyChartDisplayPrefs();
   }
   updateThemeButton();
+}
+
+/**
+ * 复盘图表的显示风格，与实盘共用同一套规则：
+ * 浅色 = 纯白画布；黑白 K 线开启时 = 白底空心阳线 + 实心墨黑阴线（描边由共享插件补齐）。
+ */
+function applyReviewChartStyle(): void {
+  if (!chart) return;
+  document.documentElement.classList.toggle('review-mono', monochromeEnabled);
+  const white = '#ffffff';
+  const ink = '#131722';
+  try {
+    if (monochromeEnabled) {
+      chart.applyOverrides({
+        'series.candlestick.upColor': white,
+        'series.candlestick.downColor': ink,
+        'series.candlestick.wickUpColor': '#000000',
+        'series.candlestick.wickDownColor': '#131722',
+        'background.color': white,
+        'panes.background': white,
+        'panes.separatorColor': '#e0e3eb',
+        'grid.horizontal.color': '#f0f3fa',
+        'grid.vertical.color': '#f0f3fa',
+        'crosshair.horizontal.color': '#9598a1',
+        'crosshair.vertical.color': '#9598a1',
+        'crosshair.labelBackground': '#131722',
+        'crosshair.labelTextColor': white,
+        'axis.price.lineColor': '#e0e3eb',
+        'axis.price.textColor': '#787b86',
+        'axis.time.lineColor': '#e0e3eb',
+        'axis.time.textColor': '#787b86',
+        'legend.textColor': '#131722',
+        'legend.labelColor': '#787b86',
+        'legend.upColor': '#131722',
+        'legend.downColor': '#131722',
+        'lastPrice.upColor': '#131722',
+        'lastPrice.downColor': '#131722',
+        'lastPrice.labelBackground': '#131722',
+        'lastPrice.labelTextColor': white,
+        'volume.upColor': '#c9cdd6',
+        'volume.downColor': '#dfe3eb',
+      }, { layer: 'host' });
+    } else {
+      chart.resetOverrides([
+        'background.color', 'panes.background', 'panes.separatorColor',
+        'grid.horizontal.color', 'grid.vertical.color',
+        'crosshair.horizontal.color', 'crosshair.vertical.color',
+        'crosshair.labelBackground', 'crosshair.labelTextColor',
+        'axis.price.lineColor', 'axis.price.textColor',
+        'axis.time.lineColor', 'axis.time.textColor',
+        'legend.textColor', 'legend.labelColor',
+        'series.candlestick.upColor', 'series.candlestick.downColor',
+        'series.candlestick.wickUpColor', 'series.candlestick.wickDownColor',
+        'legend.upColor', 'legend.downColor',
+        'lastPrice.upColor', 'lastPrice.downColor',
+        'lastPrice.labelBackground', 'lastPrice.labelTextColor',
+        'volume.upColor', 'volume.downColor',
+      ], { layer: 'host' });
+      if (appTheme === 'light') applyPureWhiteChartStyle(chart, true);
+    }
+    chart.requestRender();
+  } catch { /* 只是外观，失败不影响行情与画线 */ }
+}
+
+function toggleMonochrome(): void {
+  monochromeEnabled = !monochromeEnabled;
+  writeUiFlag(MONOCHROME_STORAGE_KEY, monochromeEnabled);
+  applyReviewChartStyle();
+}
+
+function toggleFourBarCount(): void {
+  fourBarCountVisible = !fourBarCountVisible;
+  writeUiFlag(FOUR_BAR_COUNT_STORAGE_KEY, fourBarCountVisible);
+  try { chart?.requestRender(); } catch { /* ignore */ }
 }
 
 function toggleTheme(): void {
@@ -1005,7 +1095,9 @@ function renderChartContextMenu(): void {
     { action: 'toggle-trade-marks', label: tradeMarksVisible ? '隐藏交易记录' : '显示交易记录' },
     { action: 'toggle-session', label: sessionVisible ? '隐藏时段标记' : '显示时段标记' },
     { action: 'toggle-ema', label: emaVisible ? '隐藏 EMA20' : '显示 EMA20' },
+    { action: 'toggle-four-bar-count', label: fourBarCountVisible ? '隐藏每4根计数' : '显示每4根计数' },
     { action: 'toggle-crosshair', label: crosshairVisible ? '隐藏十字光标' : '显示十字光标' },
+    { action: 'toggle-monochrome', label: monochromeEnabled ? '恢复彩色 K 线' : '切换黑白 K 线' },
     'sep',
     { action: 'scroll-end', label: '回到最新 K 线' },
   ];
@@ -1061,7 +1153,9 @@ function installChartContextMenu(): void {
     else if (action === 'toggle-trade-marks') toggleTradeMarksVisible();
     else if (action === 'toggle-session') toggleSession();
     else if (action === 'toggle-ema') toggleEma();
+    else if (action === 'toggle-four-bar-count') toggleFourBarCount();
     else if (action === 'toggle-crosshair') toggleCrosshairVisible();
+    else if (action === 'toggle-monochrome') toggleMonochrome();
     else if (action === 'scroll-end') {
       try { chart?.scrollToEnd(); } catch { /* ignore */ }
     }
@@ -1179,12 +1273,50 @@ function stopReplayPickingWatch(): void {
   setExistingDrawingsLocked(false);
 }
 
+/** 图表左上角极简图例（与实盘同款）：只显示品种名和最近 24 小时涨跌幅，不铺开 OHLCV 长说明。 */
+function updateReviewMiniLegend(): void {
+  const symEl = document.getElementById('chart-mini-sym');
+  const chgEl = document.getElementById('chart-mini-chg');
+  const def = INSTRUMENT_MAP[activeSymbol];
+  if (symEl) symEl.textContent = def.name;
+  if (!chgEl) return;
+  const show = (text: string, cls: 'up' | 'down' | 'flat'): void => {
+    chgEl.textContent = text;
+    chgEl.className = cls;
+  };
+  const raw = datasets.get(activeSymbol)?.bars;
+  if (!raw || raw.length < 2) {
+    show('—', 'flat');
+    return;
+  }
+  const last = raw[raw.length - 1]!;
+  const cutoff = last.time - 86_400_000;
+  // 取 24 小时前或之前最近的一根作为基准；不足 24 小时的新品种用最早一根。
+  let ref = raw[0]!;
+  let lo = 0;
+  let hi = raw.length - 2;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const bar = raw[mid]!;
+    if (bar.time <= cutoff) { ref = bar; lo = mid + 1; }
+    else { hi = mid - 1; }
+  }
+  if (!Number.isFinite(ref.close) || ref.close === 0 || !Number.isFinite(last.close)) {
+    show('—', 'flat');
+    return;
+  }
+  const pct = ((last.close - ref.close) / ref.close) * 100;
+  if (!Number.isFinite(pct)) { show('—', 'flat'); return; }
+  show(`${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`, pct > 0 ? 'up' : pct < 0 ? 'down' : 'flat');
+}
+
 function updateStatusBar(): void {
   const info = $('status-info');
   if (!widgetReady || !chart) {
     info.innerHTML = '';
     return;
   }
+  updateReviewMiniLegend();
   const ds = datasets.get(activeSymbol);
   const def = INSTRUMENT_MAP[activeSymbol];
   if (!ds) {
@@ -1242,6 +1374,8 @@ function defaultToolbarItems(): WidgetMenuItem[] {
 }
 
 function createWidget(): void {
+  // 先清掉旧版全局设置里保存的「非交易时段压暗」开关，再创建图表，避免启动瞬间闪出灰带。
+  sanitizeReviewChartSettingsStorage();
   const host = $('chart-host');
   const options: ChartWidgetOptions = {
     symbol: activeSymbol,
@@ -1344,7 +1478,8 @@ function createWidget(): void {
         priceAxis: true,
         timeAxis: true,
         grid: true,
-        legend: true,
+        // 与实盘一致的极简图例：关闭库自带的 OHLCV 长图例，由左上角「品种名 + 涨跌幅」覆盖层代替。
+        legend: false,
         indicatorValueLabels: true,
         priceAxisAddButton: false,
       },
@@ -1367,10 +1502,21 @@ async function afterReady(): Promise<void> {
   if (!chart || !widget) return;
   try { widget.setTheme(appTheme); } catch { /* ignore */ }
   chart.setTheme(appTheme);
-  applyPureWhiteChartStyle(chart, appTheme === 'light');
+  // 与实盘同步的共享覆盖层：每 4 根计数、黑白空心蜡烛描边。
+  try {
+    registerFourBarNumberOverlay(
+      chart,
+      () => activeTimeframe,
+      () => fourBarCountVisible,
+      () => activeSymbol.endsWith('USDT') ? 'continuous' : 'session',
+    );
+  } catch { /* ignore */ }
+  try { registerMonochromeCandleOutline(chart, () => monochromeEnabled); } catch { /* ignore */ }
+  applyReviewChartStyle();
   chart.setDrawingTool(null);
   applyChartDisplayPrefs();
-  applySessionShading();
+  // 复盘画布保持纯白：关闭图表库的非交易时段压暗底色（灰条），时段只由「时段」指标的边界线/开盘点标注。
+  disableReviewSessionShading();
   // 各盘时段标记（自定义指标，画在价格区，不进画线、不进布局）
   try { chart.registerIndicator(createSessionIndicatorPlugin()); } catch { /* ignore */ }
   // 多/空仓位：需要界面时只保留紧凑的 R:R 标签（由覆盖层插件绘制，原生长文字默认关闭）
@@ -1430,7 +1576,7 @@ function bindChartEvents(c: Chart): void {
       if (!widget) return;
       // 回放期间也照常保存：回放里画的线、写的标记在退出回放 / 切品种后都要保留
       try {
-        saveLayout(activeSymbol, stripOverlayDrawings(widget.captureLayout()));
+        saveLayout(activeSymbol, withoutSessionShading(stripOverlayDrawings(widget.captureLayout())));
       } catch { /* ignore */ }
       updateStatusBar();
     }, 450);
@@ -1585,7 +1731,9 @@ function toggleSession(): void {
 async function restoreOrInitLayout(symbol: InstrumentId): Promise<void> {
   if (!chart || !widget) return;
   const ds = datasets.get(symbol);
-  const saved = loadSavedLayout(symbol);
+  const rawSaved = loadSavedLayout(symbol);
+  // 旧存档的 settings 里带着 sessionShadingVisible:true；恢复前先清掉，否则 restoreLayout 会把灰带重新打开。
+  const saved = rawSaved == null ? null : withoutSessionShading(rawSaved);
   if (ds && layoutMatchesSymbol(saved, symbol)) {
     const savedTf = saved.timeframe;
     if (isTimeframeId(savedTf) && canAggregate(ds.sourceIntervalSec, TIMEFRAME_MAP[savedTf].seconds)) {
@@ -1597,6 +1745,9 @@ async function restoreOrInitLayout(symbol: InstrumentId): Promise<void> {
     }
     try {
       await widget.restoreLayout(saved);
+      // 旧存档已按关闭压暗还原；再锁一次，确保任何恢复分支后画布都是纯白。
+      disableReviewSessionShading();
+      if (rawSaved !== saved) saveLayout(symbol, saved);
       // restoreLayout 可能带来原指标，确保只有 EMA20
       const ema = chart.getActiveIndicators().find((ind) => ind.id === 'ema');
       if (ema) {
@@ -1632,13 +1783,14 @@ async function restoreOrInitLayout(symbol: InstrumentId): Promise<void> {
     try { chart.scrollToEnd(); } catch { /* ignore */ }
     migrateChartRiskRewards(chart, `review:${symbol}`);
   }
+  disableReviewSessionShading();
 }
 
 function persistActiveLayout(): void {
   if (!widget || !widgetReady) return;
   // 回放期间同样保存（captureLayout 只存画线、指标、周期、布局，不存回放进度；回放进度另有存档）
   try {
-    saveLayout(activeSymbol, stripOverlayDrawings(widget.captureLayout()));
+    saveLayout(activeSymbol, withoutSessionShading(stripOverlayDrawings(widget.captureLayout())));
   } catch { /* ignore */ }
 }
 
@@ -2039,6 +2191,7 @@ function refreshEmptyState(): void {
     const def = INSTRUMENT_MAP[activeSymbol];
     $('empty-title').textContent = `还没有 ${def.name}（${def.id}）的历史 K 线`;
   }
+  updateReviewMiniLegend();
   refreshUpdateButtonLabel();
 }
 
@@ -2094,7 +2247,7 @@ function openImportModal(): void {
         <button class="modal-close" type="button" data-close title="关闭">×</button>
       </div>
       <div class="modal-body">
-        <div class="section-title">当前品种数据<small>保存在本机浏览器，不上传网络 · 可单独隐藏/显示顶部标签</small></div>
+        <div class="section-title">当前品种数据</div>
         <div class="ds-list">${dsRows}</div>
 
         <div class="section-title">导入历史 K 线 CSV</div>
@@ -2116,21 +2269,12 @@ function openImportModal(): void {
             <span class="file-name" id="import-file-name">未选择文件</span>
             <button class="btn btn-primary" id="btn-do-import" type="button" disabled>开始导入</button>
           </div>
-          <p class="import-help">
-            必需列：<code>timestamp,open,high,low,close</code>，<code>volume</code> 可选。可直接使用 MT5 “导出到 CSV”产出的 <code>&lt;DATE&gt;,&lt;TIME&gt;,&lt;OPEN&gt;,…</code> 文件；也支持分号、制表符分隔及常见日期格式（YYYY-MM-DD、DD.MM.YYYY 等）。未标时区的时间按 UTC 原样保留。
-          </p>
           <div class="result-box" id="import-result" style="display:none"></div>
         </div>
 
-        <div class="section-title">自动更新<small>只读取公开行情，不会交易</small></div>
-        <p class="import-help" style="margin-top:0">
-          顶栏按钮<b>只更新当前品种</b>：停在币安品种（XAUUSDT / CLUSDT）时只从币安拉该品种的 <b>1 分钟 K 线</b>（<b>按 MT5 作息剔除休市时段</b>），不需要打开 MT5，图表可切 1m / 5m / 15m / 30m / 1h / 4h / 1d；停在 MT5 品种（XAUUSD / WTI / EURUSD / USDJPY / US500 美500）时只从本机正在运行的 MetaTrader 5 读取该品种的 1 分钟 K 线（<b>只拉缺口 + 3 小时重叠</b>，不再是每次 6 万根）。<b>按住 Shift 点击</b> = 全部<b>可见</b>品种更新（MT5 + 币安两个来源并行，已隐藏的品种不更新）。数据合并到本地：重叠的时间以最新数据为准，更早的历史保留，<b>已有的画线、指标和布局不会丢失</b>。需要先用“启动复盘台.bat”启动本服务。<br/>
-          <b>隐藏品种</b>只影响顶部标签：数据、画线、回放状态都原样保留。现在 7 个品种（含 MT5 黄金 XAUUSD、原油 WTI）默认都显示在顶部；不想看可以点每行的「隐藏」，之后随时点「显示」恢复。<br/>
-          不想切到某个品种，也可以直接点它那一行的「更新」：只拉这一个品种（隐藏状态也能更新）。<b>MT5 黄金 / 原油 / 美500</b> 首次更新会额外拉取约 3–6 年的日线历史，拉完在「1D」周期就能看很多年；外汇暂不拉长历史。
-        </p>
+        <div class="section-title">自动更新</div>
       </div>
       <div class="modal-foot">
-        <span class="foot-note">删除数据不会删除该品种的画线；隐藏品种也不会删数据，重新显示后画线和回放进度都在。</span>
         <button class="btn btn-ghost" type="button" data-close>关闭</button>
       </div>
     </div>`;
@@ -2481,12 +2625,6 @@ function refreshUpdateButtonLabel(): void {
   for (const id of ['btn-mt5', 'btn-empty-mt5']) {
     const btn = $(id);
     if (btn) btn.title = title;
-  }
-  const desc = $('empty-desc');
-  if (desc) {
-    desc.textContent = src === 'binance'
-      ? '这个品种的行情来自币安：点下面的按钮直接拉 1 分钟 K 线（周六周日的 K 线已剔除），不需要打开 MT5；首次全量约 2–3 分钟，之后增量只要几秒。也可以把 CSV 拖进来。数据只保存在这台电脑的浏览器里。'
-      : '这个品种的行情来自本机 MT5：先打开并登录 MT5，再点下面的按钮读取 1 分钟 K 线。也可以把 MT5 或券商导出的 CSV 拖进来。数据只保存在这台电脑的浏览器里。';
   }
 }
 
@@ -2944,7 +3082,6 @@ async function ensureReviewTool(root: HTMLElement): Promise<void> {
       box.innerHTML = `<div class="review-tool-error">
         <b>交易复盘工具没能启动</b>
         <p>${esc(message)}</p>
-        <p class="rt-hint">请确认桌面「学习\\交易复盘工具\\app.py」还在，并且本机已安装 Python。工具的数据仍保存在它自己的「数据」文件夹里，不会丢。</p>
         <button class="btn btn-primary" id="rt-retry" type="button">重试启动</button>
       </div>`;
       box.querySelector('#rt-retry')?.addEventListener('click', () => void ensureReviewTool(root));
@@ -2965,7 +3102,6 @@ async function openReviewTool(): Promise<void> {
           <div class="review-tool-title">
             <span class="review-tool-dot"></span>
             <b>交易复盘工具</b>
-            <span class="review-tool-sub">自动记录 · MT5 成交同步 / 币安成交截图识别</span>
           </div>
           <div class="review-tool-actions">
             <button class="btn btn-ghost" id="rt-reload" type="button" title="重新加载内嵌页面">刷新</button>
@@ -3679,14 +3815,27 @@ async function migrateLegacyMt5Time(): Promise<number> {
     const bars = ds.bars.map((bar) => ({ ...bar, time: bar.time - mt5ServerOffsetMs(bar.time) }));
     await putDataset({ ...ds, bars, timeBase: 'utc' });
     const saved = loadSavedLayout(ds.symbol);
-    if (saved) saveLayout(ds.symbol, shiftLayoutTimes(saved, (ms) => ms - mt5ServerOffsetMs(ms)));
+    if (saved) saveLayout(ds.symbol, withoutSessionShading(shiftLayoutTimes(saved, (ms) => ms - mt5ServerOffsetMs(ms))));
     migrated++;
   }
   return migrated;
 }
 
-async function boot(): Promise<void> {
-  applyTheme(appTheme, false);
+type DeskView = 'live' | 'review';
+
+function setDeskView(view: DeskView): void {
+  document.documentElement.dataset.view = view;
+}
+
+function requestedDeskView(): DeskView {
+  try { return new URLSearchParams(window.location.search).get('view') === 'review' ? 'review' : 'live'; } catch { return 'live'; }
+}
+
+let reviewBootPromise: Promise<void> | null = null;
+let liveOpening = false;
+
+/** 初始化历史复盘界面。只在真正切换到复盘时执行，实盘首屏不再等待它。 */
+async function bootReviewSurface(): Promise<void> {
   bindUi();
   installUndoRedoHotkeys();
   renderInstrumentTabs();
@@ -3726,54 +3875,99 @@ async function boot(): Promise<void> {
     try { localStorage.setItem(APP_STORAGE.activeSymbol, activeSymbol); } catch { /* ignore */ }
   }
   createWidget();
-  // 桌面版（复盘台.exe）以 ?view=live 启动：打开软件直接进入实时看盘（实盘）页面
-  if (shouldOpenLiveOnStart()) window.setTimeout(() => void openLiveDeskFlow(), 80);
 }
 
-function shouldOpenLiveOnStart(): boolean {
-  try { return new URLSearchParams(window.location.search).get('view') === 'live'; } catch { return false; }
+function ensureReviewReady(): Promise<void> {
+  if (!reviewBootPromise) {
+    reviewBootPromise = bootReviewSurface().catch((error) => {
+      reviewBootPromise = null;
+      throw error;
+    });
+  }
+  return reviewBootPromise;
 }
 
-/** 打开实时看盘（顶栏「实时看盘」按钮与桌面版启动时自动打开共用同一流程）。 */
-async function openLiveDeskFlow(): Promise<void> {
-  if (document.getElementById('live-overlay')) return;
-  const btn = $('btn-live') as HTMLButtonElement;
-  if (btn.dataset.busy === '1') return;
-  const label = btn.querySelector('span');
-  const originalLabel = label?.textContent || '实时看盘';
-  btn.dataset.busy = '1';
-  btn.classList.add('is-preparing');
-  if (label) label.textContent = '准备中…';
+/** 从实盘的「复盘」切换按钮进入历史复盘；复盘首帧就绪前实盘覆盖层保持显示。 */
+async function showReviewView(): Promise<void> {
+  setDeskView('review');
   try {
-// 一键就绪：请求本地服务检查/准备网络代理与 MT5（公开版的该步骤为兼容占位，不自动启动外部程序）
-    let prepared: { ok?: boolean; proxy?: { started?: boolean; restarted?: boolean; auxStarted?: boolean; binanceOk?: boolean }; mt5?: { started?: boolean }; steps?: string[] } | null = null;
-    try {
-      const response = await fetch('/api/live/prepare', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
-      });
-      const data = await response.json().catch(() => null);
-      if (data && typeof data === 'object') prepared = data;
-    } catch { /* 准备接口异常不阻止打开看盘面板 */ }
+    await ensureReviewReady();
+    window.dispatchEvent(new Event('resize'));
+  } catch (error) {
+    setDeskView('live');
+    toast(`复盘界面加载失败：${error instanceof Error ? error.message : String(error)}`, 'error', 5000);
+    throw error;
+  }
+}
+
+interface LivePrepareResult {
+  ok?: boolean;
+  mt5?: { ready?: boolean; started?: boolean };
+  steps?: string[];
+}
+
+/** 行情源准备在后台并行做：先让实盘界面立即出现，收到结果后再提示。 */
+function prepareLiveEnvironmentInBackground(): Promise<LivePrepareResult | null> {
+  return fetch('/api/live/prepare', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+  }).then(async (response) => {
+    const data = await response.json().catch(() => null);
+    return data && typeof data === 'object' ? data as LivePrepareResult : null;
+  }).catch(() => null).then((prepared) => {
     if (prepared) {
       const steps = Array.isArray(prepared.steps) ? prepared.steps.filter(Boolean) : [];
-      const changed = !!(prepared.proxy?.started || prepared.proxy?.restarted || prepared.proxy?.auxStarted || prepared.mt5?.started);
       if (prepared.ok === false) {
-        toast(steps.length > 0 ? steps.join('；') : '梯子或 MT5 未能自动准备，请手动检查', 'warn', 6500);
-      } else if (changed) {
-        toast(steps.length > 0 ? steps.join('；') : '梯子与 MT5 已就绪', 'success', 4800);
-      } else if (prepared.proxy?.binanceOk === false) {
-        toast('梯子端口已开启，但暂未连上币安；MT5 已就绪，可稍后重试', 'warn', 5200);
+        toast(steps.length > 0 ? steps.join('；') : 'MT5 未能自动准备，请手动检查', 'warn', 6500);
+      } else if (prepared.mt5?.started) {
+        toast(steps.length > 0 ? steps.join('；') : 'MT5 已就绪', 'success', 4800);
       }
     }
+    return prepared;
+  });
+}
+
+/** 打开实时看盘（首屏直接启动 / 复盘顶栏「实时看盘」按钮共用）。 */
+async function openLiveDeskFlow(): Promise<void> {
+  if (document.getElementById('live-overlay') || liveOpening) return;
+  liveOpening = true;
+  const btn = document.getElementById('btn-live') as HTMLButtonElement | null;
+  if (btn?.dataset.busy === '1') { liveOpening = false; return; }
+  const label = btn?.querySelector('span');
+  const originalLabel = label?.textContent || '实时看盘';
+  if (btn) btn.dataset.busy = '1';
+  btn?.classList.add('is-preparing');
+  if (label) label.textContent = '准备中…';
+  try {
+    // 行情源准备与前端模块加载并行；实盘界面会先挂载显示，不等待一键准备完成。
+    const preparePromise = prepareLiveEnvironmentInBackground();
     const mod = await import('./live/live-panel');
-    await mod.openLiveDesk({ theme: appTheme });
+    await mod.openLiveDesk({
+      theme: appTheme,
+      prepare: preparePromise,
+      onMounted: () => setDeskView('live'),
+      onSwitchToReview: showReviewView,
+    });
   } catch (error) {
     toast(`实时看盘加载失败：${error instanceof Error ? error.message : String(error)}`, 'error', 5000);
+    if (!document.getElementById('live-overlay')) {
+      // 极端情况下实盘模块加载失败：回退到仍可用的历史复盘，避免窗口停在空白首屏。
+      try { await showReviewView(); } catch { /* 已提示 */ }
+    }
   } finally {
-    btn.dataset.busy = '0';
-    btn.classList.remove('is-preparing');
+    liveOpening = false;
+    if (btn) btn.dataset.busy = '0';
+    btn?.classList.remove('is-preparing');
     if (label) label.textContent = originalLabel;
   }
+}
+
+async function boot(): Promise<void> {
+  applyTheme(appTheme, false);
+  const entry = requestedDeskView();
+  setDeskView(entry);
+  updateHint();
+  if (entry === 'review') await showReviewView();
+  else await openLiveDeskFlow();
 }
 
 // 将调试入口挂在 window（仅同源本地使用，便于排障）
@@ -3783,7 +3977,7 @@ declare global {
       get chart(): Chart | null;
       get widget(): ChartWidget | null;
       datasets: Map<InstrumentId, StoredDataset>;
-      getState(): { symbol: InstrumentId; timeframe: TimeframeId; emaVisible: boolean; replayActive: boolean; hidden: string[]; theme: UiTheme };
+      getState(): { symbol: InstrumentId; timeframe: TimeframeId; emaVisible: boolean; replayActive: boolean; hidden: string[]; theme: UiTheme; monochrome: boolean };
       reloadActiveChart(): Promise<void>;
     };
   }
@@ -3792,8 +3986,10 @@ window.__reviewDesk = {
   get chart() { return chart; },
   get widget() { return widget; },
   datasets,
-  getState: () => ({ symbol: activeSymbol, timeframe: activeTimeframe, emaVisible, replayActive, hidden: [...hiddenSymbols], theme: appTheme }),
+  getState: () => ({ symbol: activeSymbol, timeframe: activeTimeframe, emaVisible, fourBarCountVisible, replayActive, hidden: [...hiddenSymbols], theme: appTheme, monochrome: monochromeEnabled }),
   reloadActiveChart: () => reloadActiveChart(),
 };
 
-void boot();
+void boot().catch((error) => {
+  toast(`界面启动失败：${error instanceof Error ? error.message : String(error)}`, 'error', 6000);
+});

@@ -25,13 +25,14 @@ interface SessionDef {
  * 各盘的当地时间。改这里就能调整时段定义：
  * 东京盘 09:00–18:00（东京时间，无夏令时）
  * 伦敦盘 08:00–17:00（伦敦时间）
- * 美盘   08:00–17:00（纽约时间）
- * 图表上显示的是换算成北京时间后的开盘时刻。
+ * 美盘   09:30–16:00（纽约时间，美股常规交易时段；自动跟随夏令时）
+ * 图表上显示的是换算成北京时间后的开盘时刻：
+ * 美盘冬令时 22:30–次日 05:00，夏令时 21:30–次日 04:00。
  */
 export const SESSIONS: readonly SessionDef[] = [
   { id: 'tokyo', name: '东京盘', zone: 'Asia/Tokyo', startHour: 9, endHour: 18, color: '#5aa9ff' },
   { id: 'london', name: '伦敦盘', zone: 'Europe/London', startHour: 8, endHour: 17, color: '#f0b90b' },
-  { id: 'newyork', name: '美盘', zone: 'America/New_York', startHour: 8, endHour: 17, color: '#ff6b6b' },
+  { id: 'newyork', name: '美盘', zone: 'America/New_York', startHour: 9.5, endHour: 16, color: '#ff6b6b' },
 ];
 
 interface Boundary {

@@ -43,6 +43,9 @@ const alertService = new AlertService({
   channelsPath: process.env.ALERT_CHANNELS_PATH ? path.resolve(process.env.ALERT_CHANNELS_PATH) : undefined,
 });
 const HOST = process.env.HOST || '127.0.0.1';
+if (!['127.0.0.1', 'localhost', '::1'].includes(String(HOST).toLowerCase())) {
+  throw new Error(`复盘台只允许监听回环地址，拒绝 HOST=${HOST}`);
+}
 const PORT = Number(process.env.PORT || 4173);
 const OPEN_BROWSER = process.argv.includes('--open');
 const ALLOWED_SYMBOLS = new Set(['XAUUSD', 'WTI', 'EURUSD', 'USDJPY', 'US500']);
@@ -69,6 +72,14 @@ const MIME = {
 
 let updateInFlight = null;
 let dealsInFlight = null;
+/** 实时看盘前端发布的当前图表上下文（只在本机进程内存，供讲盘陪审团/自动化读取，不写磁盘）。 */
+let reviewContextSnapshot = null;
+const reviewContextClosedOwners = new Set();
+
+function isLoopbackAddress(address) {
+  const value = String(address || '').toLowerCase();
+  return value === '127.0.0.1' || value === '::1' || value === '::ffff:127.0.0.1';
+}
 
 /* ───────────────────────── 数据库 ───────────────────────── */
 
@@ -1404,10 +1415,83 @@ async function handleAlerts(req, res, pathname) {
   }
 }
 
+async function handleReviewContext(req, res, pathname) {
+  if (pathname === '/api/review-context') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendJson(req, res, 405, { ok: false, error: '请使用 GET 请求。' });
+      return;
+    }
+    if (!reviewContextSnapshot) {
+      sendJson(req, res, 200, { ok: true, available: false, context: null });
+      return;
+    }
+    sendJson(req, res, 200, {
+      ok: true,
+      available: true,
+      ageMs: Math.max(0, Date.now() - Number(reviewContextSnapshot.receivedAt || 0)),
+      context: reviewContextSnapshot,
+    });
+    return;
+  }
+  if (req.method !== 'POST') {
+    sendJson(req, res, 405, { ok: false, error: '请使用 POST 请求。' });
+    return;
+  }
+  let body;
+  try { body = await readJson(req); } catch { sendJson(req, res, 400, { ok: false, error: '请求体不是合法 JSON。' }); return; }
+  if (pathname === '/api/review-context/clear') {
+    const ownerId = typeof body?.ownerId === 'string' ? body.ownerId.slice(0, 128) : '';
+    if (ownerId) {
+      reviewContextClosedOwners.add(ownerId);
+      // 有界 tombstone：阻止已关闭面板的晚到 publish 复活旧快照。
+      while (reviewContextClosedOwners.size > 64) {
+        reviewContextClosedOwners.delete(reviewContextClosedOwners.values().next().value);
+      }
+    }
+    if (!ownerId || reviewContextSnapshot?.ownerId === ownerId) reviewContextSnapshot = null;
+    sendJson(req, res, 200, { ok: true });
+    return;
+  }
+  if (pathname === '/api/review-context/publish') {
+    if (!body || typeof body !== 'object' || !body.activeId || !body.timeframe || !Array.isArray(body.bars)) {
+      sendJson(req, res, 400, { ok: false, error: '图表上下文缺少 activeId / timeframe / bars。' });
+      return;
+    }
+    const ownerId = typeof body.ownerId === 'string' ? body.ownerId.slice(0, 128) : '';
+    if (ownerId && reviewContextClosedOwners.has(ownerId)) {
+      sendJson(req, res, 409, { ok: false, error: '该图表发布者已经关闭。' });
+      return;
+    }
+    // 只保留可序列化图表快照；截图 dataURL 若过大则丢弃，不影响结构化数据。
+    const image = typeof body.chartImageDataUrl === 'string' && body.chartImageDataUrl.startsWith('data:image/png;base64,')
+      ? body.chartImageDataUrl : '';
+    const context = { ...body, ownerId: ownerId || body.ownerId, chartImageDataUrl: image, receivedAt: Date.now() };
+    const structureBytes = Buffer.byteLength(JSON.stringify({ ...context, chartImageDataUrl: '' }), 'utf8');
+    if (structureBytes + Buffer.byteLength(image, 'utf8') > 36 * 1024 * 1024) {
+      context.chartImageDataUrl = '';
+    }
+    reviewContextSnapshot = context;
+    sendJson(req, res, 200, {
+      ok: true,
+      activeId: context.activeId,
+      timeframe: context.timeframe,
+      bars: context.bars.length,
+      drawings: Array.isArray(context.drawings) ? context.drawings.length : 0,
+      hasImage: !!context.chartImageDataUrl,
+    });
+    return;
+  }
+  sendJson(req, res, 404, { ok: false, error: 'Not Found' });
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || '/', `http://${HOST}:${PORT}`);
     const pathname = url.pathname;
+    if (pathname.startsWith('/api/') && !isLoopbackAddress(req.socket.remoteAddress)) {
+      sendJson(req, res, 403, { ok: false, error: 'Forbidden：复盘台 API 仅接受回环连接。' });
+      return;
+    }
     if (pathname.startsWith('/api/') && req.method !== 'GET' && req.method !== 'HEAD') {
       if (!isTrustedApiWrite(req)) {
         sendJson(req, res, 403, { ok: false, error: 'Forbidden：写接口只接受本机页面的 JSON 请求。' });
@@ -1428,6 +1512,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === '/api/ocr') {
       await handleOcr(req, res);
+      return;
+    }
+    if (pathname === '/api/review-context' || pathname.startsWith('/api/review-context/')) {
+      await handleReviewContext(req, res, pathname);
       return;
     }
     if (pathname.startsWith('/api/live/')) {

@@ -1,8 +1,9 @@
 /**
- * 实时看盘（按需加载）
- * - 由复盘台顶栏「实时看盘」按钮动态 import，只有打开时才加载本模块和启动后端 worker。
+ * 实时看盘（主界面，首次打开即加载）
+ * - 由入口动态 import 并先挂载界面；行情源准备与目录加载在后台继续，不挡首屏。
+ * - 历史复盘只在用户点击「复盘」切换按钮后初始化；普通 Esc 不退出、不切界面。
  * - 只读 MT5 / 币安公开行情，不读写复盘数据库、不触碰主界面数据集与回放状态。
- * - 只给当前图表订阅实时 K 线；自选列表批量报价节流轮询；关闭时销毁图表并让后端回收 worker。
+ * - 只给当前图表订阅实时 K 线；自选列表批量报价节流轮询；切回复盘时销毁图表并让后端回收 worker。
  */
 import {
   ChartWidget,
@@ -49,6 +50,9 @@ import {
 } from './live-categories';
 import { symbolBadgeFor } from './symbol-logos';
 import { registerMonochromeCandleOutline } from './monochrome-candle-outline';
+import {
+  registerFourBarNumberOverlay,
+} from './four-bar-number-indicator';
 import './live.css';
 
 type LiveTf = '1m' | '5m' | '15m' | '30m' | '1h' | '4h' | '1d';
@@ -255,6 +259,7 @@ const STORAGE = {
   privateOverlay: 'trade-review-desk:live:private-overlay-v1',
   collapsedGroups: 'trade-review-desk:live:ui:collapsed-groups-v1',
   monochrome: 'trade-review-desk:live:ui:monochrome-v1',
+  fourBarCount: 'trade-review-desk:live:ui:four-bar-count-v1',
   volumeVisible: 'trade-review-desk:live:ui:volume-visible-v1',
 };
 
@@ -489,6 +494,12 @@ class LiveFeed implements DataFeed {
 
 export interface OpenLiveDeskOptions {
   theme?: 'dark' | 'light';
+  /** 后端一键就绪（只检查 / 启动 MT5）；界面先挂载，收到结果后再加载行情目录。 */
+  prepare?: Promise<unknown>;
+  /** 根节点已经挂到页面上（用于此时隐藏后面的复盘界面）。 */
+  onMounted?: () => void;
+  /** 点击明确的「复盘」切换按钮时回调；返回的 Promise 完成后再关闭实盘覆盖层。 */
+  onSwitchToReview?: () => void | Promise<void>;
 }
 
 declare global {
@@ -502,6 +513,8 @@ declare global {
         chartDrawingsOwner: string;
         quotes: number; drawings: number;
       };
+      /** 给讲盘陪审团/测试读取当前品种、周期、visible bars、画线与干净图表快照（不落盘）。 */
+      getReviewContext(captureImage?: boolean): Record<string, unknown> | null;
       get privateSnapshot(): PrivateSnapshot | null;
       get privateState(): string;
       get privateError(): string;
@@ -511,8 +524,8 @@ declare global {
 
 export async function openLiveDesk(options: OpenLiveDeskOptions = {}): Promise<void> {
   if (document.getElementById('live-overlay')) return;
-  const panel = new LiveDesk(options.theme === 'light' ? 'light' : 'dark');
-  await panel.mount();
+  const panel = new LiveDesk(options.theme === 'light' ? 'light' : 'dark', options.onSwitchToReview);
+  await panel.mount(options.prepare, options.onMounted);
 }
 
 class LiveDesk {
@@ -532,6 +545,8 @@ class LiveDesk {
   private drawingDefaults: DrawingDefaultsKeeper | null = null;
   /** 画线撤销 / 重做历史（只记画线；实时看盘面板是 aria-modal 对话框，库自带的 Ctrl+Z 不会触发，由这里接管） */
   private drawingHistory: DrawingHistory | null = null;
+  private readonly onSwitchToReview?: () => void | Promise<void>;
+  private switchingToReview = false;
   private emaVisible = true;
   private currentTool: ToolId = 'select';
   private closed = false;
@@ -539,11 +554,20 @@ class LiveDesk {
   private suppressSave = false;
   /** 当前图表里实际装载的是哪个品种的画线（切换品种加载期间为空：这段时间的事件不能写盘，否则旧品种的画线会被存到新品种名下） */
   private chartOwnerId = '';
+  private chartOwnerTf: LiveTf | '' = '';
+  private chartGeneration = 0;
   private saveTimer: number | undefined;
   private quoteTimer: number | undefined;
   private quoteInFlight = false;
   private volumeRefreshInFlight = false;
   private volumeRefreshTimer: number | undefined;
+  /** 供「讲盘陪审团」直连读取的当前图表上下文发布（仅本机 127.0.0.1 内存，不落盘）。 */
+  private reviewContextTimer: number | undefined;
+  private reviewContextDebounce: number | undefined;
+  private reviewContextInFlight = false;
+  private reviewContextDirty = false;
+  private reviewContextAbort: AbortController | null = null;
+  private readonly reviewContextOwnerId = `live-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   private quoteFailures: Record<string, number> = { mt5: 0, binance: 0 };
   private lastQuoteAt = 0;
   private feedState: ConnectionState | '' = '';
@@ -608,6 +632,8 @@ class LiveDesk {
   private collapsedGroups = new Set<string>();
   /** K 线黑白款（阴阳线同色描边/空心，配色走灰阶），持久化在 localStorage */
   private monochrome = false;
+  /** 每4根计数覆盖层开关（右键菜单可切换，默认打开） */
+  private fourBarCountVisible = true;
   /** 下方成交量副图是否显示（右键菜单或顶栏按钮切换），持久化在 localStorage */
   private volumeVisible = true;
   /* 价格警报：状态来自后端 /api/alerts/status，规则与触发记录由后端持久化 */
@@ -628,8 +654,9 @@ class LiveDesk {
   private alertToastSymbolId = '';
   private alertPushProviderTouched = false;
 
-  constructor(theme: 'dark' | 'light') {
+  constructor(theme: 'dark' | 'light', onSwitchToReview?: () => void | Promise<void>) {
     this.theme = theme;
+    this.onSwitchToReview = onSwitchToReview;
     this.root = document.createElement('div');
     this.root.id = 'live-overlay';
     this.root.className = 'live-overlay';
@@ -650,7 +677,7 @@ class LiveDesk {
     this.cleanup.push(() => target.removeEventListener(type, listener, opts));
   }
 
-  async mount(): Promise<void> {
+  async mount(prepare?: Promise<unknown>, onMounted?: () => void): Promise<void> {
     this.sideHidden = readStorage(STORAGE.sideHidden) === '1';
     // 实时看盘默认把品种列表放在右侧（TradingView 式）；可在品种栏右上角按钮切回左侧
     this.sideRight = readStorage(STORAGE.sideRight) !== '0';
@@ -672,6 +699,7 @@ class LiveDesk {
     this.favorites = this.loadFavorites();
     this.collapsedGroups = this.loadCollapsedGroups();
     this.monochrome = readStorage(STORAGE.monochrome) === '1';
+    this.fourBarCountVisible = readStorage(STORAGE.fourBarCount) !== '0';
     this.volumeVisible = readStorage(STORAGE.volumeVisible) !== '0';
     this.root.innerHTML = this.template();
     document.body.appendChild(this.root);
@@ -691,6 +719,7 @@ class LiveDesk {
         quotes: self.quotes.size,
         drawings: (() => { try { return self.chart?.getDrawings().length || 0; } catch { return 0; } })(),
       }),
+      getReviewContext: (captureImage = true) => self.buildReviewContext(captureImage),
       get privateSnapshot() { return self.privateSnap; },
       get privateState() { return self.privateState; },
       get privateError() { return self.privateError; },
@@ -709,6 +738,18 @@ class LiveDesk {
       this.positionQuickPicker();
     });
     this.on(window, 'beforeunload', () => this.saveDrawingsNow());
+    this.on(window, 'pagehide', () => this.close());
+    onMounted?.();
+    // 先把实盘骨架显示出来；一键就绪与行情目录读取在后台继续，不再挡着首屏。
+    void this.loadCatalogAfterPrepare(prepare);
+  }
+
+  private async loadCatalogAfterPrepare(prepare?: Promise<unknown>): Promise<void> {
+    this.setLoading('正在准备行情源…');
+    if (prepare) {
+      try { await prepare; } catch { /* 准备失败也继续尝试读取已有行情源 */ }
+    }
+    if (this.closed) return;
     await this.loadCatalog();
   }
 
@@ -726,8 +767,9 @@ class LiveDesk {
             <button class="live-icon-btn" id="live-side-swap" type="button" title="品种栏在右侧，点击移到左侧" aria-label="切换品种栏左右位置" aria-pressed="true">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h15M16 5l3 3-3 3"/><path d="M20 16H5M8 13l-3 3 3 3"/></svg>
             </button>
-            <button class="live-icon-btn" id="live-close" type="button" title="关闭实时看盘（Esc）" aria-label="关闭实时看盘">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+            <button class="live-switch-btn" id="live-close" type="button" title="切换到历史复盘" aria-label="切换到历史复盘">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h15M16 5l3 3-3 3"/><path d="M20 16H5M8 13l-3 3 3 3"/></svg>
+              <span>复盘</span>
             </button>
           </div>
         </div>
@@ -784,7 +826,6 @@ class LiveDesk {
               <div class="live-chart-error-card">
                 <div class="live-chart-error-title">这一张图暂时没加载出来</div>
                 <div class="live-chart-error-msg" id="live-chart-error-msg"></div>
-                <div class="live-chart-error-tip">可以点左侧其他品种再切回来，或检查 MT5 / 网络后重试。</div>
               </div>
             </div>
             <div class="live-axis-resizer live-hidden" id="live-axis-resizer" role="separator" aria-orientation="vertical" aria-label="调节图表右侧价格轴宽度" aria-valuemin="58" aria-valuemax="180" aria-valuenow="70" tabindex="0" title="拖动调节图表右侧价格轴宽度，双击恢复自动；聚焦后可用左右方向键微调"></div>
@@ -805,7 +846,6 @@ class LiveDesk {
             <div class="live-quickpicker live-hidden" id="live-quickpicker" role="dialog" aria-label="选择快捷画图工具">
               <div class="live-quickpicker-head">
                 <strong>快捷画图工具</strong>
-                <span>点亮即加入，再点移除</span>
                 <button type="button" id="live-quickpicker-close">完成</button>
               </div>
               <div class="live-quickpicker-grid" id="live-quickpicker-grid"></div>
@@ -842,7 +882,6 @@ class LiveDesk {
                     <label class="la-check"><input type="checkbox" id="live-alert-desktop" checked /> 桌面提醒（声音 + 右下角）</label>
                     <label class="la-check"><input type="checkbox" id="live-alert-push" checked /> 微信推送（手机）</label>
                   </div>
-                  <div class="la-hint" id="live-alert-hint">按最新价「穿越」目标价才触发：上破从下方走到 ≥ 目标价，下破从上方走到 ≤ 目标价。创建时现价已在目标另一侧的不会立刻响，要等价格回到另一侧后再穿越。</div>
                   <div class="lvp-error" id="live-alert-form-error" role="alert"></div>
                   <div class="lvp-actions la-form-actions">
                     <button type="button" id="live-alert-cancel-edit" class="live-hidden">取消编辑</button>
@@ -868,12 +907,11 @@ class LiveDesk {
                     <button type="submit" class="lvp-primary" id="live-alert-push-save">保存</button>
                   </div>
                 </form>
-                <div class="la-tip" id="live-alert-push-tip"><b>Server酱 Turbo（最省事）：</b>手机或电脑打开 <b>sct.ftqq.com</b> → 微信扫码登录 → 在「SendKey」页面复制 <b>SCT 开头</b>的 SendKey → 粘贴到上面 → 点「保存」→ 点「发送测试」。<br><b>PushPlus 推送加（条数多）：</b>打开 <b>pushplus.plus</b> → 微信扫码登录 → 按提示完成实名认证 → 在「一对一推送 / 个人中心」复制 <b>Token</b>（32 位左右）→ 选上面的 PushPlus → 粘贴 → 保存 → 发送测试。</div>
                 <div class="la-test-result" id="live-alert-push-msg"></div>
               </div>
               <div class="la-section">
                 <div class="la-section-title">桌面提醒 <span>Windows 原生通知 + 提示音</span></div>
-                <div class="la-desktop-row"><span>触发时播放提示音并在右下角弹出系统通知；实时看盘最小化或关闭后仍由后台提醒（复盘台窗口需保持运行，电脑不能睡眠）。</span><button type="button" id="live-alert-test-desktop">测试桌面提醒</button></div>
+                <div class="la-desktop-row"><button type="button" id="live-alert-test-desktop">测试桌面提醒</button></div>
                 <div class="la-test-result" id="live-alert-desktop-msg"></div>
               </div>
               <div class="la-section">
@@ -889,7 +927,7 @@ class LiveDesk {
 
   private bindStatic(): void {
     const close = this.$('live-close');
-    close.addEventListener('click', () => this.close());
+    close.addEventListener('click', () => void this.switchToReview());
     const search = this.$('live-search') as HTMLInputElement;
     search.addEventListener('input', () => {
       if (this.searchDebounce != null) window.clearTimeout(this.searchDebounce);
@@ -1812,6 +1850,12 @@ class LiveDesk {
         this.setAlertPanelOpen(false);
         return;
       }
+      if (this.privatePanelOpen) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.setPrivatePanelOpen(false);
+        return;
+      }
       // 以图表当前真实的画线工具为准（防止工具栏状态与引擎不同步时误把整个面板关掉）。
       // 画线中（包括文字/备注正在输入、只点了第一个锚点）按 Esc 一律先退出画线，面板保留。
       if (this.currentTool !== 'select' || !!this.chart?.getDrawingTool()) {
@@ -1825,7 +1869,7 @@ class LiveDesk {
         (target as HTMLElement).blur();
         return;
       }
-      this.close();
+      // 实盘是主界面：普通状态下 Esc 不再关闭 / 退回复盘，只有左侧明确的「复盘」切换按钮才换界面。
       return;
     }
     if (typing) return;
@@ -1930,7 +1974,7 @@ class LiveDesk {
     const list = this.$('live-list');
     const box = document.createElement('div');
     box.className = 'live-list-empty live-fatal';
-    box.innerHTML = `<div class="live-fatal-title">暂时连不上行情源</div><div class="live-fatal-msg">${esc(message)}</div><div class="live-fatal-tip">MT5 外汇/黄金需要本机 MT5 已打开并登录；币安加密行情需要网络可访问。也可以先只开其中一个。</div><button type="button" class="live-retry" id="live-catalog-retry">重试连接</button>`;
+    box.innerHTML = `<div class="live-fatal-title">暂时连不上行情源</div><div class="live-fatal-msg">${esc(message)}</div><button type="button" class="live-retry" id="live-catalog-retry">重试连接</button>`;
     list.appendChild(box);
     box.querySelector('#live-catalog-retry')?.addEventListener('click', () => void this.loadCatalog());
   }
@@ -2323,7 +2367,7 @@ class LiveDesk {
           + `<span class="live-pin-toggle">${hidden ? '展开' : '隐藏'}</span></button>`;
         const body = hidden ? '' : `<div class="live-pin-group-body" data-pin-group-body="${key}">${metas.length
           ? metas.map((meta) => this.rowHtml(meta)).join('')
-          : `<div class="live-pin-empty">把品种拖到这里 · 或在「全部品种」点 ☆ 加入${key === 'watch' ? '（新加的默认进待观察区）' : ''}</div>`}</div>`;
+      : '<div class="live-pin-empty" aria-hidden="true"></div>'}</div>`;
         return `<div class="live-pin-group${hidden ? ' is-hidden' : ''}" data-pin-group="${key}">${head}${body}</div>`;
       }).join('');
     } else {
@@ -2761,6 +2805,7 @@ class LiveDesk {
     writeStorage(STORAGE.volumeVisible, visible ? '1' : '0');
     try { this.chart?.setVolumeVisible(visible); } catch { /* ignore */ }
     this.updateHeader();
+    this.scheduleReviewContext(100);
   }
 
   /** 黑白 K 线（模仿 TradingView 空心蜡烛）：纯白背景、空心白阳线带黑色细边、实心黑阴线；
@@ -2834,9 +2879,115 @@ class LiveDesk {
     this.applyMonochromeStyle();
     try { this.chart?.requestRender(); } catch { /* ignore */ }
     this.updateHeader();
+    this.scheduleReviewContext(120);
+  }
+
+  /** 右键菜单开关「每4根计数」：只影响只读覆盖层，不修改用户画线。 */
+  private toggleFourBarCount(): void {
+    this.fourBarCountVisible = !this.fourBarCountVisible;
+    writeStorage(STORAGE.fourBarCount, this.fourBarCountVisible ? '1' : '0');
+    try { this.chart?.requestRender(); } catch { /* ignore */ }
+    this.scheduleReviewContext(100);
   }
 
   /* ───────────── 图表与实时订阅 ───────────── */
+
+  /** 收集当前图表的只读上下文：品种/周期/图表内真实K线/画线/可见范围/干净图表快照。 */
+  private buildReviewContext(captureImage = true): Record<string, unknown> | null {
+    if (this.closed || !this.chart || !this.activeId || this.chartOwnerId !== this.activeId || this.chartOwnerTf !== this.activeTf) return null;
+    const chart = this.chart;
+    const meta = this.symbols.get(this.activeId);
+    let bars: Array<{ time: number; open: number; high: number; low: number; close: number; volume: number }> = [];
+    let drawings: DrawingState[] = [];
+    let visibleRange: { from: number; to: number } | null = null;
+    let indicators: Array<{ id: string; instanceId: string; visible: boolean }> = [];
+    let chartImageDataUrl = '';
+    try {
+      bars = chart.getData().map((b) => ({
+        time: Math.round(Number(b.time)), open: Number(b.open), high: Number(b.high),
+        low: Number(b.low), close: Number(b.close), volume: Number(b.volume || 0),
+      })).filter((b) => Number.isFinite(b.time) && [b.open, b.high, b.low, b.close].every(Number.isFinite));
+    } catch { /* ignore */ }
+    try { drawings = chart.getDrawings(); } catch { /* ignore */ }
+    try { visibleRange = chart.getVisibleTimeRange(); } catch { /* ignore */ }
+    try {
+      const raw = chart.getActiveIndicators() as unknown as Array<{ id?: string; instanceId?: string; visible?: boolean }>;
+      indicators = (raw || []).map((x) => ({ id: String(x.id || ''), instanceId: String(x.instanceId || ''), visible: x.visible !== false }));
+    } catch { /* ignore */ }
+    if (captureImage) {
+      try {
+        const url = chart.screenshotDataURL({ type: 'png', pixelRatio: 1.25, width: 1600, height: 900, theme: this.theme as never });
+        if (typeof url === 'string' && url.startsWith('data:image/png;base64,') && url.length <= 24 * 1024 * 1024) chartImageDataUrl = url;
+      } catch { /* screenshot 失败不影响结构化数据 */ }
+    }
+    const rawId = String(this.activeId || '');
+    const cut = rawId.indexOf(':');
+    return {
+      version: 1,
+      view: 'live',
+      ownerId: this.reviewContextOwnerId,
+      activeId: rawId,
+      source: meta?.source || (cut > 0 ? rawId.slice(0, cut) : ''),
+      symbol: meta?.symbol || (cut > 0 ? rawId.slice(cut + 1) : rawId),
+      display: meta?.display || meta?.description || rawId,
+      digits: Number(meta?.digits || 2),
+      timeframe: this.activeTf,
+      theme: this.theme,
+      monochrome: this.monochrome,
+      fourBarCountVisible: this.fourBarCountVisible,
+      visibleRange,
+      bars,
+      drawings,
+      indicators,
+      chartImageDataUrl,
+      capturedAt: Date.now(),
+      pageUrl: typeof location !== 'undefined' ? location.href : '',
+    };
+  }
+
+  /** 每次发布带截图以防后端被关闭/重启时短暂丢状态；数据只进复盘台本机内存。 */
+  private async publishReviewContext(): Promise<void> {
+    if (this.closed) return;
+    if (this.reviewContextInFlight) { this.reviewContextDirty = true; return; }
+    const payload = this.buildReviewContext(true);
+    if (!payload || !Array.isArray(payload.bars) || (payload.bars as unknown[]).length === 0) return;
+    this.reviewContextDirty = false;
+    this.reviewContextInFlight = true;
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.reviewContextAbort = ctrl;
+    const abortTimer = ctrl ? window.setTimeout(() => ctrl.abort(), 5000) : undefined;
+    try {
+      await fetch('/api/review-context/publish', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+        signal: ctrl?.signal,
+      });
+    } catch { /* 上下文发布失败不能影响实时看盘 */ } finally {
+      if (abortTimer != null) window.clearTimeout(abortTimer);
+      this.reviewContextAbort = null;
+      this.reviewContextInFlight = false;
+      if (this.closed) this.clearReviewContext();
+      else if (this.reviewContextDirty) this.scheduleReviewContext(60);
+    }
+  }
+
+  private clearReviewContext(): void {
+    try {
+      void fetch('/api/review-context/clear', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ownerId: this.reviewContextOwnerId }), keepalive: true,
+      }).catch(() => undefined);
+    } catch { /* ignore */ }
+  }
+
+  private scheduleReviewContext(delay = 180): void {
+    if (this.closed) return;
+    this.reviewContextDirty = true;
+    if (this.reviewContextDebounce != null) window.clearTimeout(this.reviewContextDebounce);
+    this.reviewContextDebounce = window.setTimeout(() => {
+      this.reviewContextDebounce = undefined;
+      void this.publishReviewContext();
+    }, delay);
+  }
 
   private createWidget(): void {
     const host = this.$('live-chart-host');
@@ -2869,7 +3020,8 @@ class LiveDesk {
         commandPalette: false,
         hotkeySheet: false,
         goToDate: false,
-        screenshot: false,
+        // 仅供讲盘陪审团读取图表干净截图；不增加界面工具条。
+        screenshot: true,
         copyImage: false,
         shareView: false,
         autoFib: false,
@@ -2952,6 +3104,15 @@ class LiveDesk {
         if (this.closed) return;
         this.chart = readyChart;
         this.widget = readyWidget;
+        // 每 4 根基数一次（日内按日、小时按周、日线按年重置），作为只读价格区覆盖层。
+        try {
+          registerFourBarNumberOverlay(
+            readyChart,
+            () => this.activeTf,
+            () => this.fourBarCountVisible,
+            () => this.symbols.get(this.activeId)?.source === 'binance' ? 'continuous' : 'session',
+          );
+        } catch { /* ignore */ }
         registerRiskRewardRLabels(readyChart);
         registerMonochromeCandleOutline(
           readyChart,
@@ -2979,6 +3140,7 @@ class LiveDesk {
         } catch { /* ignore */ }
         this.bindChartEvents(readyChart);
         this.restoreDrawings(this.activeId);
+        this.chartOwnerTf = this.activeTf;
         // 画线撤销/重做历史：以恢复后的画线为起点
         try {
           this.drawingHistory?.dispose();
@@ -2993,6 +3155,10 @@ class LiveDesk {
         this.updateHint();
         this.updateHeader();
         window.setTimeout(() => { if (!this.closed && this.feedState === '') this.updateHeader(); }, 150);
+        // 图表就绪后立即发布一次上下文，并低频刷新（最新 K / 画线 / 截图）。
+        this.scheduleReviewContext(100);
+        if (this.reviewContextTimer != null) window.clearInterval(this.reviewContextTimer);
+        this.reviewContextTimer = window.setInterval(() => { void this.publishReviewContext(); }, 2500);
       },
     };
     this.widget = new ChartWidget(host, options);
@@ -3000,6 +3166,9 @@ class LiveDesk {
 
   private bindChartEvents(c: Chart): void {
     const debouncedSave = () => this.scheduleSaveDrawings();
+    try { c.on('dataUpdate', () => this.scheduleReviewContext(180)); } catch { /* ignore */ }
+    try { c.on('visibleRangeChange', () => this.scheduleReviewContext(180)); } catch { /* ignore */ }
+    try { c.on('indicatorChange', () => this.scheduleReviewContext(120)); } catch { /* ignore */ }
     try {
       c.on('drawingCreate', () => {
         this.scheduleSaveDrawings();
@@ -3055,6 +3224,7 @@ class LiveDesk {
 
   private scheduleSaveDrawings(): void {
     if (this.suppressSave) return;
+    this.scheduleReviewContext(180);
     if (this.saveTimer != null) window.clearTimeout(this.saveTimer);
     this.saveTimer = window.setTimeout(() => this.saveDrawingsNow(), 300);
   }
@@ -3167,6 +3337,7 @@ class LiveDesk {
     this.emaVisible = !this.emaVisible;
     this.ensureEma();
     this.updateHeader();
+    this.scheduleReviewContext(100);
   }
 
   /* ───────────── 价格警报（后端常驻引擎 + 桌面通知 + 微信推送） ───────────── */
@@ -3181,6 +3352,10 @@ class LiveDesk {
       label: this.emaVisible ? '隐藏 EMA20' : '显示 EMA20',
       checked: this.emaVisible,
       onSelect: () => this.toggleEma(),
+    }, {
+      label: '每4根计数',
+      checked: this.fourBarCountVisible,
+      onSelect: () => this.toggleFourBarCount(),
     }, {
       label: this.monochrome ? '恢复彩色 K 线' : '切换黑白 K 线',
       checked: this.monochrome,
@@ -4167,19 +4342,16 @@ class LiveDesk {
         <div class="lvp-status-row"><span class="lvp-dot ${esc(this.privateState)}"></span><span id="live-private-status-text">${esc(this.privateStatusText())}</span></div>
         <div class="lvp-meta">API Key：${esc(this.privateKeyMasked)}（已打码显示） · 只保存在本机</div>
         <label class="lvp-toggle"><input type="checkbox" id="live-private-overlay-toggle" ${this.privateOverlayOn ? 'checked' : ''} /> 在图表上显示持仓线 / 挂单线</label>
-        <div class="lvp-note">只读：只调用「持仓 / 挂单 / 账户」三个查询接口，不会下单、撤单或平仓。持仓线与挂单线只画在对应的币安永续图上，切到 MT5 品种不会串画。</div>
         <div class="lvp-actions"><button type="button" class="lvp-danger" data-private-action="clear">断开并清除本机密钥</button></div>`;
       return;
     }
     body.innerHTML = `
-      <div class="lvp-note">填一次即可：之后在图上自动画 <b>开仓价 / 浮盈带 / 止损止盈挂单 / 限价挂单</b>，每秒刷新，不再依赖币安客户端卡不卡。</div>
       <form id="live-private-form" autocomplete="off" novalidate>
         <label class="lvp-field"><span>API Key</span><input id="live-private-key" type="text" spellcheck="false" autocomplete="off" placeholder="币安 API 管理里生成的 API Key" /></label>
         <label class="lvp-field"><span>API Secret / 私钥</span><textarea id="live-private-secret" rows="3" spellcheck="false" autocomplete="off" placeholder="系统生成：粘贴 API Secret；自生成：粘贴 Ed25519 / RSA 私钥 PEM 整段（含 BEGIN/END 行）"></textarea></label>
         <div class="lvp-error" id="live-private-form-error" role="alert"></div>
         <div class="lvp-actions"><button type="submit" class="lvp-primary">保存并连接</button></div>
-      </form>
-      <div class="lvp-note lvp-tip"><b>两种 Key 都支持：</b>① 系统生成（HMAC，最简单）——上面填 API Key，下面填 Secret；② 自生成（Ed25519 推荐 / RSA）——币安页面选「自生成」上传你的公钥，拿到 API Key 后，下面粘贴你的私钥 PEM 整段（只存本机，不会上传）。无论哪种：勾选「读取」和「合约」（Enable Futures），<b>不要勾提现</b>；本软件只发查询请求，不会交易。<br><b>「合约」是灰色勾不上？</b>① 这个 Key 是在开通合约账户之前建的——删掉，重新建一个新 Key；② 系统生成的 HMAC Key 若 IP 不限制，只能勾「读取」——在 IP 限制里填上出口 IPv4，或改用「自生成」Ed25519 Key（通常不受此限，本软件已支持）；③ 开通了统一账户/组合保证金的账户可能无法给 Key 启用合约权限；④ 还没开通 USDⓈ-M 合约先去「合约」里开通。</div>`;
+      </form>`;
   }
 
   private setLoading(text: string): void {
@@ -4211,27 +4383,33 @@ class LiveDesk {
 
   private async reloadActive(): Promise<void> {
     if (!this.widget || !this.activeId) return;
+    const generation = ++this.chartGeneration;
     this.chartOwnerId = '';
+    this.chartOwnerTf = '';
     this.hideChartError();
     this.setLoading('正在重新加载…');
     try {
       await this.widget.setSymbol(this.activeId);
+      if (this.closed || generation !== this.chartGeneration) return;
       this.restoreDrawings(this.activeId);
+      this.chartOwnerTf = this.activeTf;
       this.drawingHistory?.reset();
       this.ensureEma();
       this.applyPrivateOverlay(this.privateSnap);
     } catch (error) {
-      this.showChartError(error instanceof Error ? error.message : String(error));
+      if (!this.closed && generation === this.chartGeneration) this.showChartError(error instanceof Error ? error.message : String(error));
     } finally {
-      this.hideLoading();
+      if (!this.closed && generation === this.chartGeneration) { this.hideLoading(); this.scheduleReviewContext(80); }
     }
   }
 
   private async switchSymbol(id: string): Promise<void> {
     if (!this.chart || !this.widget || id === this.activeId || !this.symbols.has(id)) return;
     this.saveDrawingsNow();
+    const generation = ++this.chartGeneration;
     // 图表里的画线还属于旧品种：加载新品种期间（冷门品种首次取数可能耗时数秒）任何 drawing 事件都不写盘
     this.chartOwnerId = '';
+    this.chartOwnerTf = '';
     this.activeId = id;
     writeStorage(STORAGE.active, id);
     if (this.alertPanelOpen && !this.alertEditingId) this.populateAlertSymbols(true);
@@ -4251,8 +4429,9 @@ class LiveDesk {
     this.setLoading('正在加载 K 线…');
     try {
       await this.widget.setSymbol(id);
-      if (this.closed || this.activeId !== id) return;
+      if (this.closed || generation !== this.chartGeneration || this.activeId !== id) return;
       this.restoreDrawings(id);
+      this.chartOwnerTf = this.activeTf;
       this.drawingHistory?.reset();
       this.ensureEma();
       this.applyPrivateOverlay(null);
@@ -4260,31 +4439,34 @@ class LiveDesk {
       void this.pollQuotesNow();
       void this.pollPrivateNow();
     } catch (error) {
-      if (!this.closed && this.activeId === id) this.showChartError(error instanceof Error ? error.message : String(error));
+      if (!this.closed && generation === this.chartGeneration && this.activeId === id) this.showChartError(error instanceof Error ? error.message : String(error));
     } finally {
-      if (!this.closed && this.activeId === id) this.hideLoading();
+      if (!this.closed && generation === this.chartGeneration && this.activeId === id) { this.hideLoading(); this.scheduleReviewContext(80); }
     }
   }
 
   private async switchTimeframe(tf: LiveTf): Promise<void> {
     if (!this.widget || tf === this.activeTf) return;
     this.saveDrawingsNow();
+    const generation = ++this.chartGeneration;
     this.activeTf = tf;
+    this.chartOwnerTf = '';
     writeStorage(STORAGE.timeframe, tf);
     this.hideChartError();
     this.updateHeader();
     this.setLoading('正在切换周期…');
     try {
       await this.widget.setTimeframe(tf as TimeFrame);
-      if (this.closed) return;
+      if (this.closed || generation !== this.chartGeneration || this.activeTf !== tf) return;
       this.restoreDrawings(this.activeId);
+      this.chartOwnerTf = tf;
       this.drawingHistory?.reset();
       this.ensureEma();
       this.applyPrivateOverlay(this.privateSnap);
     } catch (error) {
-      if (!this.closed) this.showChartError(error instanceof Error ? error.message : String(error));
+      if (!this.closed && generation === this.chartGeneration) this.showChartError(error instanceof Error ? error.message : String(error));
     } finally {
-      if (!this.closed) this.hideLoading();
+      if (!this.closed && generation === this.chartGeneration) { this.hideLoading(); this.scheduleReviewContext(80); }
     }
   }
 
@@ -4292,9 +4474,32 @@ class LiveDesk {
     // 图表底部的快捷键提示条已按需求移除（界面不再显示任何操作说明文字）。
   }
 
+  /** 只有明确的切换按钮走这里：先等复盘界面就绪，再撤掉实盘覆盖层，切换过程不露空白。 */
+  private async switchToReview(): Promise<void> {
+    if (this.closed || this.switchingToReview) return;
+    this.switchingToReview = true;
+    const btn = this.root.querySelector<HTMLButtonElement>('#live-close');
+    const label = btn?.querySelector('span');
+    if (btn) btn.disabled = true;
+    if (label) label.textContent = '切换中…';
+    try {
+      await this.onSwitchToReview?.();
+      if (!this.closed) this.close();
+    } catch {
+      // 复盘加载失败时保留实盘，恢复按钮供重试（具体错误由主界面提示）。
+      this.switchingToReview = false;
+      if (btn) btn.disabled = false;
+      if (label) label.textContent = '复盘';
+    }
+  }
+
   private close(): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.reviewContextTimer != null) { window.clearInterval(this.reviewContextTimer); this.reviewContextTimer = undefined; }
+    if (this.reviewContextDebounce != null) { window.clearTimeout(this.reviewContextDebounce); this.reviewContextDebounce = undefined; }
+    this.reviewContextDirty = false;
+    try { this.reviewContextAbort?.abort(); } catch { /* ignore */ }
     this.finishPinDrag(true);
     this.saveDrawingsNow();
     if (this.quoteTimer != null) window.clearTimeout(this.quoteTimer);
@@ -4319,6 +4524,7 @@ class LiveDesk {
       void fetch('/api/live/release', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', keepalive: true,
       }).catch(() => undefined);
+      this.clearReviewContext();
     } catch { /* ignore */ }
   }
 }
